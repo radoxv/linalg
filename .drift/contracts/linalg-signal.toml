@@ -1,0 +1,167 @@
+drift = "0.3"
+id = "linalg-signal"
+intent = "Verify radix-2 Cooley-Tukey and Bluestein arbitrary-length FFT plans, explicit normalization and Parseval conservation, overflow-safe bin frequencies, periodic vs symmetric Window weights and ENBW, stateful FIR filtering and reset, Schur-Cohn IIR BIBO stability in validate() and constructor, polyphase FIR Resampler rate/DC/anti-alias/streaming, and bit-exact error atomicity."
+
+[use]
+profile = "linalg-api@1"
+
+[scope]
+surface = "linalg.signal"
+writes = ["dst", "filter_state"]
+reads = ["dst", "filter_state"]
+indirect = "none"
+
+[bind]
+code = [
+  "signal/signal.v",
+  "signal/fft.v",
+  "signal/window.v",
+  "signal/filter.v",
+  "signal/resampler.v",
+  "signal/signal_test.v",
+  "signal/signal_laws_test.v",
+]
+
+[cases.fft-radix2-roundtrip-and-parseval-ortho]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "fft_radix2_ortho"
+when.int_arg = 8
+when.samples = [1.0, -2.0, 3.0, 0.5, -1.5, 2.5, 0.0, -0.5]
+when.float_tol = 1e-11
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.fft-bluestein-prime-and-composite]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "fft_bluestein"
+when.int_input = 7
+when.int_arg = 12
+when.samples = [1.0, -1.0, 2.0, 0.5, -0.5, 3.0, -2.0]
+when.float_tol = 1e-10
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.fft-real-sinusoid-peak-and-bin-freq]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "fft_sinusoid"
+when.int_arg = 16
+when.float_input = 1600.0
+when.float_arg = 300.0
+when.float_tol = 1e-10
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.float_output = 300.0
+then.float_secondary = -800.0
+then.bool_output = true
+
+[cases.fft-forbid-overlap-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "fft_overlap_forbid"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+then.ok = false
+then.error_code = "191006"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.window-periodic-vs-symmetric-hann-weights]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "window_hann_modes"
+when.int_arg = 4
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [0.0, 0.75, 0.75, 0.0, 0.0, 0.5, 1.0, 0.5]
+then.bool_output = true
+
+[cases.fir-filter-convolution-state-and-reset]
+at = ["unit"]
+writes = ["dst", "filter_state"]
+when.operation = "fir_state_reset"
+when.samples = [0.5, 0.25, 0.25]
+when.samples_b = [2.0, 4.0, 0.0, 0.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 2.5, 1.5, 1.0]
+then.float_output = 1.0
+then.bool_output = true
+
+[cases.fir-nan-reject-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "fir_nan_atomic"
+when.samples = [0.5, 0.5]
+when.samples_b = [9.0, 9.0]
+then.ok = false
+then.error_code = "191005"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.iir-stable-impulse-response-and-reset]
+at = ["unit"]
+writes = ["dst", "filter_state"]
+when.operation = "iir_stable"
+when.samples = [1.0]
+when.samples_b = [1.0, -0.5]
+when.float_arg = 0.25
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 0.5, 0.25, 0.125]
+then.bool_output = true
+
+[cases.iir-unstable-poles-and-zero-a0-rejected]
+at = ["unit"]
+writes = []
+when.operation = "iir_unstable"
+when.samples = [1.0, -1.0]
+when.samples_b = [1.0, -0.8]
+when.float_arg = 0.25
+then.ok = false
+then.error_code = "191007"
+then.category = "invalid_input"
+then.text_output = "validate_unit=191007|validate_margin=191007|zero_a0=191007"
+
+[cases.resampler-rational-ratio-dc-antialias-and-stream]
+at = ["unit"]
+writes = ["dst", "filter_state"]
+when.operation = "resampler_dc_stream"
+when.int_input = 6
+when.int_arg = 4
+when.float_input = 1000.0
+when.float_tol = 1e-3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 2
+then.float_output = 1500.0
+then.bool_output = true
+
+[cases.resampler-short-dst-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "resampler_short_dst"
+when.int_input = 3
+when.int_arg = 2
+when.samples = [1.0, 2.0, 3.0, 4.0]
+then.ok = false
+then.error_code = "191004"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.signal-unset-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "signal_zero_unset"
+then.ok = false
+then.error_code = "191001"
+then.category = "invalid_input"
+then.text_output = "fft=191001|win=191001|fir=191002|iir=191002|res=191002"

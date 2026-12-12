@@ -1,0 +1,123 @@
+drift = "0.3"
+id = "linalg-blas"
+intent = "Verify dense vector/matrix constructors, dot and compensated dot, overflow-safe vector/matrix norms, GEMV, cache-blocked GEMM with transpose and alpha/beta scaling, triangular TRSV, strict disjointness, zero-value/unset fail-closed handling, and bit-exact error atomicity on NaN."
+
+[use]
+profile = "linalg-api@1"
+
+[scope]
+surface = "linalg.blas"
+writes = ["dst"]
+reads = ["dst"]
+indirect = "none"
+
+[bind]
+code = ["linalg.v", "blas.v", "linalg_test.v", "linalg_laws_test.v"]
+
+[cases.dot-and-compensated-cancellation]
+at = ["unit"]
+writes = []
+when.operation = "dot_compensated"
+when.samples = [100000000.0, 1.0, -100000000.0]
+when.samples_b = [100000000.0, 1.0, 100000000.0]
+then.ok = true
+then.error_code = ""
+then.float_output = 1.0
+
+[cases.vector-and-matrix-norms-and-overflow-safe-l2]
+at = ["unit"]
+writes = []
+when.operation = "norms_valid_and_invalid"
+when.samples = [3.0, -4.0]
+when.samples_b = [1.0, -2.0, -3.0, 4.0]
+when.float_input = 1e200
+then.ok = true
+then.error_code = ""
+then.items = [7.0, 5.0, 4.0, 6.0, 7.0]
+then.bool_output = true
+then.text_output = "bad_vec=190001|bad_mat=190001"
+
+[cases.gemv-no-trans-and-trans-alpha-beta]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "gemv_ops"
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+when.samples_b = [1.0, -1.0, 2.0]
+when.float_input = 2.0
+when.float_arg = 0.5
+then.ok = true
+then.error_code = ""
+then.items = [11.0, 23.0, 11.0, 17.0, 23.0]
+
+[cases.gemm-blocked-matches-reference]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "gemm_blocked"
+when.int_arg = 2
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+when.samples_b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+then.ok = true
+then.error_code = ""
+then.items = [58.0, 64.0, 139.0, 154.0]
+
+[cases.gemm-transposed-alpha-beta-scaling]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "gemm_trans_scale"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+when.samples_b = [2.0, 0.0, 0.0, 2.0]
+when.float_input = 2.0
+when.float_arg = 0.5
+then.ok = true
+then.error_code = ""
+then.items = [5.0, 12.0, 8.0, 17.0]
+
+[cases.gemm-overlap-denied-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "gemm_overlap"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+then.ok = false
+then.error_code = "190005"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.gemm-nan-reject-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "gemm_nan_atomic"
+when.samples = [9.0, 9.0, 9.0, 9.0]
+then.ok = false
+then.error_code = "190004"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.trsv-lower-upper-and-unit-diagonal]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "trsv_valid"
+when.samples = [2.0, 0.0, 3.0, 4.0]
+when.samples_b = [4.0, 10.0]
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 1.0, 2.0, -5.0]
+
+[cases.trsv-singular-rejected-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "trsv_singular"
+when.samples = [2.0, 0.0, 3.0, 0.0]
+when.samples_b = [7.0, 7.0]
+then.ok = false
+then.error_code = "190006"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.unset-policy-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "blas_zero_and_unset"
+then.ok = false
+then.error_code = "190001"
+then.category = "invalid_input"
+then.text_output = "cfg=190001|blk0=190001|gemm_beta=190001|uninit=190002"

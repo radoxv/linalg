@@ -1,0 +1,147 @@
+drift = "0.3"
+id = "linalg-optimize"
+intent = "Verify two-phase Simplex LP optimality, general bounds, infeasibility, unboundedness, iteration limits, cooperative base.context cancellation and deadlines, VarId isolation, strict SolveStatus vs primal extraction separation, unconstrained L-BFGS and box-constrained projected gradient, explicit approx_grad_tol vs iteration_limit, and zero-value fail-closed handling."
+
+[use]
+profile = "linalg-api@1"
+
+[scope]
+surface = "linalg.optimize"
+writes = ["dst", "problem"]
+reads = ["dst", "problem"]
+indirect = "none"
+
+[bind]
+code = [
+  "optimize/optimize.v",
+  "optimize/lp.v",
+  "optimize/continuous.v",
+  "optimize/optimize_test.v",
+  "optimize/optimize_laws_test.v",
+]
+
+[cases.lp-maximize-optimal-and-primal-extraction]
+at = ["unit"]
+writes = ["dst", "problem"]
+when.operation = "lp_maximize_optimal"
+when.samples = [3.0, 5.0]
+when.samples_b = [1.0, 0.0, 4.0, 0.0, 2.0, 12.0, 3.0, 2.0, 18.0]
+when.float_tol = 1e-7
+then.ok = true
+then.error_code = ""
+then.text_output = "optimal"
+then.float_output = 36.0
+then.items = [2.0, 6.0]
+then.bool_output = true
+
+[cases.lp-minimize-eq-ge-and-general-bounds]
+at = ["unit"]
+writes = ["dst", "problem"]
+when.operation = "lp_minimize_general_bounds"
+when.samples = [1.0, 1.0]
+when.samples_b = [-2.0, 5.0, 0.0, 10.0, 2.0]
+when.float_tol = 1e-7
+then.ok = true
+then.error_code = ""
+then.text_output = "optimal"
+then.float_output = 2.0
+then.items = [-2.0, 4.0]
+then.bool_output = true
+
+[cases.lp-infeasible-denies-primal]
+at = ["unit"]
+writes = []
+when.operation = "lp_infeasible"
+when.samples = [1.0, 1.0, 2.0, 1.0, 1.0, 5.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "infeasible"
+then.bool_output = false
+then.int_output = 192006
+
+[cases.lp-unbounded-denies-primal]
+at = ["unit"]
+writes = []
+when.operation = "lp_unbounded"
+when.samples = [1.0, 1.0]
+when.samples_b = [1.0, -1.0, 1.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "unbounded"
+then.bool_output = false
+
+[cases.lp-iteration-limit-denies-primal]
+at = ["unit"]
+writes = []
+when.operation = "lp_iter_limit"
+when.int_limit = 1
+when.samples = [3.0, 5.0]
+when.samples_b = [1.0, 0.0, 4.0, 0.0, 2.0, 12.0, 3.0, 2.0, 18.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "iteration_limit"
+then.bool_output = false
+
+[cases.lp-context-cancel-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "lp_context_cancel_deadline"
+then.ok = true
+then.error_code = ""
+then.text_output = "cancel=canceled|deadline=time_limit|uninit_ctx=192002"
+then.bool_output = false
+
+[cases.lp-varid-cross-problem-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lp_varid_isolation"
+then.ok = true
+then.error_code = ""
+then.text_output = "own_some=true|foreign_none=true|zero_none=true"
+then.bool_output = true
+
+[cases.continuous-lbfgs-rosenbrock-optimal]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "continuous_lbfgs_rosenbrock"
+when.samples = [-1.2, 1.0]
+when.float_tol = 1e-5
+then.ok = true
+then.error_code = ""
+then.text_output = "optimal"
+then.items = [1.0, 1.0]
+then.bool_output = true
+
+[cases.continuous-box-projected-gd-active-boundary]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "continuous_box_pgd"
+when.samples = [2.0, 3.0]
+when.samples_b = [1.0, 2.0, 4.0, 5.0]
+when.float_tol = 1e-6
+then.ok = true
+then.error_code = ""
+then.text_output = "optimal"
+then.items = [1.0, 2.0]
+then.bool_output = true
+
+[cases.continuous-iteration-limit-vs-approximate]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "continuous_limit_vs_approx"
+when.samples = [-1.2, 1.0]
+when.int_limit = 1
+when.float_arg = 10.0
+then.ok = true
+then.error_code = ""
+then.text_output = "limit=iteration_limit|limit_primal=false|approx=approximate|approx_primal=true"
+then.bool_output = true
+
+[cases.optimize-invalid-limits-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "optimize_zero_invalid"
+then.ok = false
+then.error_code = "192001"
+then.category = "invalid_input"
+then.text_output = "sense=192001|bounds=192003|var_after_con=192003|cap=192008|nil_cb=192012|uninit=192002"

@@ -1,0 +1,150 @@
+drift = "0.3"
+id = "linalg-factor"
+intent = "Verify LU partial pivoting, determinant, exact 1-norm rcond, singularity rejection, column-pivoted Householder QR orthonormality, rank detection, least squares, Cholesky LL^T symmetry/SPD checks and log-determinant, direct solve/solve_into without matrix inversion, and bit-exact error atomicity."
+
+[use]
+profile = "linalg-api@1"
+
+[scope]
+surface = "linalg.factor"
+writes = ["dst"]
+reads = ["dst"]
+indirect = "none"
+
+[bind]
+code = ["linalg.v", "factor.v", "solve.v", "linalg_test.v", "linalg_laws_test.v"]
+
+[cases.lu-partial-pivoting-and-determinant]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "lu_pivoting_det"
+when.samples = [0.0, 2.0, 2.0, 1.0]
+when.samples_b = [6.0, 7.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [2.0, 3.0]
+then.float_output = -4.0
+then.int_output = -1
+then.bool_output = true
+
+[cases.lu-multi-rhs-and-exact-rcond-l1]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "lu_multi_rhs_rcond"
+when.samples = [1.0, 0.0, 0.0, 4.0]
+when.samples_b = [3.0, 5.0, 8.0, 12.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [3.0, 5.0, 2.0, 3.0]
+then.float_output = 0.25
+then.bool_output = true
+
+[cases.lu-singular-matrix-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lu_singular"
+when.samples = [1.0, 2.0, 2.0, 4.0]
+then.ok = false
+then.error_code = "190006"
+then.category = "invalid_input"
+
+[cases.qr-column-pivoted-orthonormal-and-rank]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "qr_orthonormal"
+when.samples = [1.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+when.samples_b = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.qr-least-squares-overdetermined]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "qr_least_squares"
+when.samples = [1.0, 0.0, 1.0, 1.0, 1.0, 2.0]
+when.samples_b = [1.0, 3.0, 5.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 2.0]
+then.bool_output = true
+
+[cases.qr-rank-deficient-solve-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "qr_rank_deficient"
+when.samples = [1.0, 2.0, 2.0, 4.0, 3.0, 6.0]
+when.samples_b = [8.0, 8.0]
+then.ok = false
+then.error_code = "190008"
+then.category = "invalid_input"
+then.int_output = 1
+then.bool_output = true
+
+[cases.cholesky-spd-solve-and-log-det]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "cholesky_spd"
+when.samples = [4.0, 2.0, 2.0, 5.0]
+when.samples_b = [8.0, 14.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 2.0]
+then.bool_output = true
+
+[cases.cholesky-asymmetric-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cholesky_asymmetric"
+when.samples = [4.0, 1.0, 2.0, 4.0]
+then.ok = false
+then.error_code = "190007"
+then.category = "invalid_input"
+
+[cases.cholesky-indefinite-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cholesky_indefinite"
+when.samples = [1.0, 2.0, 2.0, 1.0]
+then.ok = false
+then.error_code = "190007"
+then.category = "invalid_input"
+
+[cases.solve-into-all-methods-and-residual]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "solve_all_methods"
+when.samples = [4.0, 1.0, 1.0, 3.0]
+when.samples_b = [5.0, 4.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [1.0, 1.0]
+then.bool_output = true
+
+[cases.solve-into-singular-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "solve_singular_atomic"
+when.samples = [1.0, 2.0, 2.0, 4.0]
+when.samples_b = [5.0, 6.0]
+then.ok = false
+then.error_code = "190006"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.factor-zero-value-and-destroyed-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "factor_zero_destroyed"
+then.ok = false
+then.error_code = "190002"
+then.category = "invalid_input"
+then.text_output = "lu=190002|qr=190002|chol=190002|after_destroy=190002"

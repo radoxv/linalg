@@ -1,0 +1,140 @@
+drift = "0.3"
+id = "linalg-autodiff"
+intent = "Verify forward-mode Dual elementary ops, NaN/parity edge cases, directional derivatives and forward gradients, domain error rejection, bounded reverse-mode Tape adjoint accumulation without double-counting, tensor matvec_into, generation/tape-ID Var handle invalidation with writes=[], capacity atomicity, GradientCheck finite-difference diagnostics, and zero-value fail-closed handling."
+
+[use]
+profile = "linalg-api@1"
+
+[scope]
+surface = "linalg.autodiff"
+writes = ["dst", "tape"]
+reads = ["dst", "tape"]
+indirect = "none"
+
+[bind]
+code = [
+  "autodiff/autodiff.v",
+  "autodiff/dual.v",
+  "autodiff/tape.v",
+  "autodiff/check.v",
+  "autodiff/autodiff_test.v",
+  "autodiff/autodiff_laws_test.v",
+]
+
+[cases.dual-derivative-analytic-composition]
+at = ["unit"]
+writes = []
+when.operation = "dual_analytic"
+when.float_input = 1.5
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.dual-directional-and-forward-gradient]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "dual_grad_forward"
+when.samples = [2.0, -3.0, 4.0]
+when.samples_b = [1.0, 2.0, -1.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.float_output = -16.0
+then.items = [4.0, -6.0, 8.0]
+then.bool_output = true
+
+[cases.dual-domain-errors-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dual_domain_errors"
+then.ok = false
+then.error_code = "193003"
+then.category = "invalid_input"
+then.text_output = "div0=193003|sqrt0=193003|ln0=193003|pow0=193003"
+
+[cases.tape-reverse-matches-forward-and-analytic]
+at = ["unit"]
+writes = ["tape"]
+when.operation = "tape_vs_dual"
+when.samples = [1.5, -0.75]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.tape-backward-accumulate-no-double-count]
+at = ["unit"]
+writes = ["tape"]
+when.operation = "tape_accumulate_zero"
+when.float_input = 2.0
+when.float_arg = 2.0
+then.ok = true
+then.error_code = ""
+then.float_output = 32.0
+then.float_secondary = 96.0
+then.bool_output = true
+
+[cases.tape-vector-ops-and-tensor-matvec]
+at = ["unit"]
+writes = ["dst", "tape"]
+when.operation = "tape_matvec_and_dot"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+when.samples_b = [2.0, -1.0]
+when.float_tol = 1e-12
+then.ok = true
+then.error_code = ""
+then.items = [4.0, 6.0]
+then.bool_output = true
+
+[cases.tape-stale-cross-and-zero-handles-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tape_handle_lifetime"
+then.ok = false
+then.error_code = "193005"
+then.category = "invalid_input"
+then.text_output = "stale=193005|cross=193005|zero=193005|stale_grad_none=true"
+
+[cases.tape-capacity-exceeded-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "tape_capacity_atomic"
+when.int_limit = 3
+when.samples = [1.0, 2.0, 3.0]
+then.ok = false
+then.error_code = "193006"
+then.category = "limit_exceeded"
+then.int_output = 3
+then.bool_output = true
+
+[cases.gradient-check-passes-analytic-gradient]
+at = ["unit"]
+writes = []
+when.operation = "grad_check_pass"
+when.samples = [1.0, -2.0, 0.5]
+when.float_tol = 1e-6
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 3
+
+[cases.gradient-check-detects-perturbed-gradient]
+at = ["unit"]
+writes = []
+when.operation = "grad_check_fail"
+when.samples = [1.0, -2.0, 0.5]
+when.float_tol = 1e-6
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 1
+
+[cases.autodiff-zero-value-and-unset-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "autodiff_zero_unset"
+then.ok = false
+then.error_code = "193001"
+then.category = "invalid_input"
+then.text_output = "cfg=193001|chk=193001|uninit=193002|nil_cb=193008"
