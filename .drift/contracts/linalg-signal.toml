@@ -13,13 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "signal/signal.v",
-  "signal/fft.v",
-  "signal/window.v",
-  "signal/filter.v",
-  "signal/resampler.v",
-  "signal/signal_test.v",
-  "signal/signal_laws_test.v",
+  "signal/signal.v", "signal/fft.v", "signal/window.v", "signal/filter.v", "signal/resampler.v",
+  "signal/signal_test.v", "signal/signal_laws_test.v",
 ]
 
 [cases.fft-radix2-roundtrip-and-parseval-ortho]
@@ -137,7 +132,7 @@ when.operation = "resampler_dc_stream"
 when.int_input = 6
 when.int_arg = 4
 when.float_input = 1000.0
-when.float_tol = 1e-3
+when.float_tol = 0.001
 then.ok = true
 then.error_code = ""
 then.int_output = 3
@@ -165,3 +160,9 @@ then.ok = false
 then.error_code = "191001"
 then.category = "invalid_input"
 then.text_output = "fft=191001|win=191001|fir=191002|iir=191002|res=191002"
+
+[approval]
+behavior_ref = "dr2b:cde4da3952ec"
+assurance_ref = "dr2a:5b77acebe76a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:46:57Z

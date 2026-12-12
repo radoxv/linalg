@@ -148,3 +148,9 @@ then.ok = false
 then.error_code = "190002"
 then.category = "invalid_input"
 then.text_output = "lu=190002|qr=190002|chol=190002|after_destroy=190002"
+
+[approval]
+behavior_ref = "dr2b:9d91ce4d0476"
+assurance_ref = "dr2a:1dfda3701471"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:46:57Z

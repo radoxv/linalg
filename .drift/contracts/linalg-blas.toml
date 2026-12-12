@@ -30,7 +30,7 @@ writes = []
 when.operation = "norms_valid_and_invalid"
 when.samples = [3.0, -4.0]
 when.samples_b = [1.0, -2.0, -3.0, 4.0]
-when.float_input = 1e200
+when.float_input = 1e+200
 then.ok = true
 then.error_code = ""
 then.items = [7.0, 5.0, 4.0, 6.0, 7.0]
@@ -121,3 +121,9 @@ then.ok = false
 then.error_code = "190001"
 then.category = "invalid_input"
 then.text_output = "cfg=190001|blk0=190001|gemm_beta=190001|uninit=190002"
+
+[approval]
+behavior_ref = "dr2b:36214b5441ee"
+assurance_ref = "dr2a:4f418f60a838"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:46:57Z

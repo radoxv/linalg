@@ -13,10 +13,7 @@ indirect = "none"
 
 [bind]
 code = [
-  "optimize/optimize.v",
-  "optimize/lp.v",
-  "optimize/continuous.v",
-  "optimize/optimize_test.v",
+  "optimize/optimize.v", "optimize/lp.v", "optimize/continuous.v", "optimize/optimize_test.v",
   "optimize/optimize_laws_test.v",
 ]
 
@@ -105,7 +102,7 @@ at = ["unit"]
 writes = ["dst"]
 when.operation = "continuous_lbfgs_rosenbrock"
 when.samples = [-1.2, 1.0]
-when.float_tol = 1e-5
+when.float_tol = 0.00001
 then.ok = true
 then.error_code = ""
 then.text_output = "optimal"
@@ -118,7 +115,7 @@ writes = ["dst"]
 when.operation = "continuous_box_pgd"
 when.samples = [2.0, 3.0]
 when.samples_b = [1.0, 2.0, 4.0, 5.0]
-when.float_tol = 1e-6
+when.float_tol = 0.000001
 then.ok = true
 then.error_code = ""
 then.text_output = "optimal"
@@ -145,3 +142,9 @@ then.ok = false
 then.error_code = "192001"
 then.category = "invalid_input"
 then.text_output = "sense=192001|bounds=192003|var_after_con=192003|cap=192008|nil_cb=192012|uninit=192002"
+
+[approval]
+behavior_ref = "dr2b:dd0c2f907eed"
+assurance_ref = "dr2a:da1ef281070e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:46:57Z

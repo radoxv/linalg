@@ -13,12 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "autodiff/autodiff.v",
-  "autodiff/dual.v",
-  "autodiff/tape.v",
-  "autodiff/check.v",
-  "autodiff/autodiff_test.v",
-  "autodiff/autodiff_laws_test.v",
+  "autodiff/autodiff.v", "autodiff/dual.v", "autodiff/tape.v", "autodiff/check.v",
+  "autodiff/autodiff_test.v", "autodiff/autodiff_laws_test.v",
 ]
 
 [cases.dual-derivative-analytic-composition]
@@ -113,7 +109,7 @@ at = ["unit"]
 writes = []
 when.operation = "grad_check_pass"
 when.samples = [1.0, -2.0, 0.5]
-when.float_tol = 1e-6
+when.float_tol = 0.000001
 then.ok = true
 then.error_code = ""
 then.bool_output = true
@@ -124,7 +120,7 @@ at = ["unit"]
 writes = []
 when.operation = "grad_check_fail"
 when.samples = [1.0, -2.0, 0.5]
-when.float_tol = 1e-6
+when.float_tol = 0.000001
 then.ok = true
 then.error_code = ""
 then.bool_output = false
@@ -138,3 +134,9 @@ then.ok = false
 then.error_code = "193001"
 then.category = "invalid_input"
 then.text_output = "cfg=193001|chk=193001|uninit=193002|nil_cb=193008"
+
+[approval]
+behavior_ref = "dr2b:a61c961b0a7b"
+assurance_ref = "dr2a:525f9baac865"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T11:46:57Z
