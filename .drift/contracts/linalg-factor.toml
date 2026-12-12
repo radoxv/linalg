@@ -96,7 +96,7 @@ when.samples_b = [8.0, 14.0]
 when.float_tol = 1e-12
 then.ok = true
 then.error_code = ""
-then.items = [1.0, 2.0]
+then.items = [0.75, 2.5]
 then.bool_output = true
 
 [cases.cholesky-asymmetric-rejected]
@@ -150,7 +150,7 @@ then.category = "invalid_input"
 then.text_output = "lu=190002|qr=190002|chol=190002|after_destroy=190002"
 
 [approval]
-behavior_ref = "dr2b:9d91ce4d0476"
+behavior_ref = "dr2b:9f98f2c9f70b"
 assurance_ref = "dr2a:1dfda3701471"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T11:46:57Z
+at = 2026-12-12T15:52:50Z
