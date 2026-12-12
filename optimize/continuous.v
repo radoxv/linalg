@@ -42,13 +42,46 @@ pub fn new_objective(dim int, eval_fn ObjectiveEvalFn, user_data voidptr) !Objec
 // new_box_objective creates a box-constrained smooth Objective with bounds [lower[i], upper[i]].
 // Rejects empty bounds, length mismatch, NaN, lower == +inf, upper == -inf, or lower > upper.
 pub fn new_box_objective(lower []f64, upper []f64, eval_fn ObjectiveEvalFn, user_data voidptr) !Objective {
-	_ = lower
-	_ = upper
-	_ = user_data
 	if eval_fn == unsafe { nil } {
 		return errors.new_literal(err_nil_callback, .invalid_input, 'objective eval_fn cannot be nil')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if lower.len == 0 {
+		return errors.new_literal(err_invalid_problem, .invalid_input, 'box objective dimension must be positive')
+	}
+	if lower.len != upper.len {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'lower and upper bounds length mismatch')
+	}
+	for i := 0; i < lower.len; i++ {
+		li := lower[i]
+		ui := upper[i]
+		if math.is_nan(li) || math.is_nan(ui) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'box bounds cannot be NaN')
+		}
+		if li == math.inf(1) || ui == math.inf(-1) || li > ui {
+			return errors.new_literal(err_invalid_problem, .invalid_input, 'invalid box bounds')
+		}
+	}
+	mut obj := Objective{
+		n:         lower.len
+		eval_fn:   eval_fn
+		user_data: user_data
+		bounded:   true
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			obj.destroy()
+		}
+	}
+	obj.lowers = memory.buffer[f64](lower.len) or { return translate_memory_error(err) }
+	obj.uppers = memory.buffer[f64](upper.len) or { return translate_memory_error(err) }
+	for i := 0; i < lower.len; i++ {
+		obj.lowers.set(i, lower[i]) or { return translate_memory_error(err) }
+		obj.uppers.set(i, upper[i]) or { return translate_memory_error(err) }
+	}
+	obj.valid = true
+	ok = true
+	return obj
 }
 
 // is_valid reports whether o holds an initialized Objective.
@@ -70,12 +103,37 @@ pub fn (o &Objective) has_bounds() bool {
 // staged storage (error-atomic on invalid input, non-finite gradient, or callback error;
 // caller-owned callback side effects are outside rollback scope).
 pub fn (o &Objective) evaluate_into(x []f64, mut dst []f64) !f64 {
-	_ = x
-	_ = dst
 	if !o.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized Objective')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if x.len != o.n || dst.len != o.n {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'input or gradient length mismatch')
+	}
+	for v in x {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'x contains non-finite value')
+		}
+	}
+	mut grad_tmp := []f64{len: o.n}
+	defer {
+		unsafe { grad_tmp.free() }
+	}
+	f := o.eval_fn(x, mut grad_tmp, o.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_callback_failed, .unavailable, 'objective callback failed')
+	}
+	if !math.is_finite(f) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'objective returned non-finite value')
+	}
+	for g in grad_tmp {
+		if !math.is_finite(g) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'objective returned non-finite gradient')
+		}
+	}
+	for i := 0; i < o.n; i++ {
+		dst[i] = grad_tmp[i]
+	}
+	return f
 }
 
 // destroy releases owned bound storage idempotently (safe on zero or partially initialized values).
@@ -179,17 +237,7 @@ pub fn strict_projected_gd_config(max_iterations int, max_evals int) !Continuous
 	return cfg
 }
 
-// minimize minimizes obj starting from feasible x0 under ctx and explicit cfg.
-// Rejects uninitialized ctx or obj (err_uninitialized), infeasible x0 outside box bounds
-// without silent projection (err_invalid_problem), or bounded obj with .lbfgs (err_invalid_problem).
-// Returns Solution with explicit SolveStatus (.optimal, .approximate, .iteration_limit,
-// .time_limit, .canceled, or .numerical_failure).
-pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfig) !Solution {
-	_ = x0
-	cfg.validate()!
-	if !obj.valid {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized Objective')
-	}
+fn check_cont_ctx(ctx &bctx.Context, n int, iters int, evals int, dual_res f64) !(bool, Solution) {
 	ctx.check() or {
 		code := errors.code_of(err)
 		errors.destroy_error(err)
@@ -197,20 +245,658 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 			return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
 		}
 		if code == bctx.err_canceled {
-			return Solution{
-				stat:   .canceled
-				n_vars: obj.n
-				valid:  true
+			return true, Solution{
+				stat:     .canceled
+				n_vars:   n
+				iters:    iters
+				evals:    evals
+				dual_res: dual_res
+				valid:    true
 			}
 		}
 		if code == bctx.err_deadline_exceeded {
-			return Solution{
-				stat:   .time_limit
-				n_vars: obj.n
-				valid:  true
+			return true, Solution{
+				stat:     .time_limit
+				n_vars:   n
+				iters:    iters
+				evals:    evals
+				dual_res: dual_res
+				valid:    true
 			}
 		}
 		return errors.new_literal(err_internal, .internal, 'unexpected context error')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	return false, Solution{}
+}
+
+fn clamp_box_val(v f64, l f64, u f64) f64 {
+	mut res := v
+	if !math.is_inf(l, -1) && res < l {
+		res = l
+	}
+	if !math.is_inf(u, 1) && res > u {
+		res = u
+	}
+	return res
+}
+
+fn proj_grad_inf_norm(obj &Objective, x []f64, g []f64) !f64 {
+	mut max_v := 0.0
+	if !obj.bounded {
+		for gi in g {
+			ag := math.abs(gi)
+			if ag > max_v || math.is_nan(ag) {
+				max_v = ag
+			}
+		}
+		return max_v
+	}
+	// Exact active-set KKT box stationarity residual (avoids x - g cancellation at large |x|).
+	for i := 0; i < obj.n; i++ {
+		li := obj.lowers.at(i) or { return translate_memory_error(err) }
+		ui := obj.uppers.at(i) or { return translate_memory_error(err) }
+		gi := g[i]
+		mut viol := 0.0
+		if math.is_nan(gi) {
+			viol = math.nan()
+		} else if li == ui {
+			viol = 0.0
+		} else if x[i] <= li {
+			viol = if gi < 0.0 { -gi } else { 0.0 }
+		} else if x[i] >= ui {
+			viol = if gi > 0.0 { gi } else { 0.0 }
+		} else {
+			viol = math.abs(gi)
+		}
+		if viol > max_v || math.is_nan(viol) {
+			max_v = viol
+		}
+	}
+	return max_v
+}
+
+fn box_violation(obj &Objective, x []f64) !f64 {
+	if !obj.bounded {
+		return 0.0
+	}
+	mut max_v := 0.0
+	for i := 0; i < obj.n; i++ {
+		li := obj.lowers.at(i) or { return translate_memory_error(err) }
+		ui := obj.uppers.at(i) or { return translate_memory_error(err) }
+		if !math.is_inf(li, -1) {
+			v := li - x[i]
+			if v > max_v {
+				max_v = v
+			}
+		}
+		if !math.is_inf(ui, 1) {
+			v := x[i] - ui
+			if v > max_v {
+				max_v = v
+			}
+		}
+	}
+	return max_v
+}
+
+fn build_cont_primal_solution(stat SolveStatus, x []f64, obj_val f64, iters int, evals int, primal_res f64, dual_res f64) !Solution {
+	n := x.len
+	if !math.is_finite(obj_val) || !math.is_finite(primal_res) || !math.is_finite(dual_res) {
+		return Solution{
+			stat:     .numerical_failure
+			n_vars:   n
+			iters:    iters
+			evals:    evals
+			dual_res: dual_res
+			valid:    true
+		}
+	}
+	for xi in x {
+		if !math.is_finite(xi) {
+			return Solution{
+				stat:     .numerical_failure
+				n_vars:   n
+				iters:    iters
+				evals:    evals
+				dual_res: dual_res
+				valid:    true
+			}
+		}
+	}
+	mut primal_buf := memory.buffer[f64](n) or { return translate_memory_error(err) }
+	mut ok := false
+	defer {
+		if !ok {
+			primal_buf.destroy()
+		}
+	}
+	for i := 0; i < n; i++ {
+		primal_buf.set(i, x[i]) or { return translate_memory_error(err) }
+	}
+	ok = true
+	return Solution{
+		stat:       stat
+		n_vars:     n
+		primal_buf: primal_buf
+		has_buf:    true
+		obj_val:    obj_val
+		iters:      iters
+		evals:      evals
+		primal_res: primal_res
+		dual_res:   dual_res
+		valid:      true
+	}
+}
+
+// minimize minimizes obj starting from feasible x0 under ctx and explicit cfg.
+// Rejects uninitialized ctx or obj (err_uninitialized), infeasible x0 outside box bounds
+// without silent projection (err_invalid_problem), or bounded obj with .lbfgs (err_invalid_problem).
+// Returns Solution with explicit SolveStatus (.optimal, .approximate, .iteration_limit,
+// .time_limit, .canceled, or .numerical_failure).
+pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfig) !Solution {
+	cfg.validate()!
+	if !obj.valid {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized Objective')
+	}
+	stopped0, sol0 := check_cont_ctx(ctx, obj.n, 0, 0, 0.0)!
+	if stopped0 {
+		return sol0
+	}
+	if x0.len != obj.n {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'x0 length mismatch')
+	}
+	for v in x0 {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'x0 contains non-finite value')
+		}
+	}
+	if obj.bounded {
+		if cfg.method == .lbfgs {
+			return errors.new_literal(err_invalid_problem, .invalid_input, 'L-BFGS does not support box-constrained objectives')
+		}
+		for i := 0; i < obj.n; i++ {
+			li := obj.lowers.at(i) or { return translate_memory_error(err) }
+			ui := obj.uppers.at(i) or { return translate_memory_error(err) }
+			if (!math.is_inf(li, -1) && x0[i] < li) || (!math.is_inf(ui, 1) && x0[i] > ui) {
+				return errors.new_literal(err_invalid_problem, .invalid_input, 'initial point x0 violates box bounds')
+			}
+		}
+	}
+
+	n := obj.n
+	mut x := []f64{len: n}
+	mut g := []f64{len: n}
+	mut d := []f64{len: n}
+	mut x_trial := []f64{len: n}
+	mut g_trial := []f64{len: n}
+	mut s_vec := []f64{len: n}
+	mut y_vec := []f64{len: n}
+	defer {
+		unsafe {
+			x.free()
+			g.free()
+			d.free()
+			x_trial.free()
+			g_trial.free()
+			s_vec.free()
+			y_vec.free()
+		}
+	}
+	for i := 0; i < n; i++ {
+		x[i] = x0[i]
+	}
+
+	hist_cap := if cfg.method == .lbfgs { cfg.history_size } else { 0 }
+	hist_cells := if hist_cap > 0 {
+		cells := memory.checked_mul_u64(u64(hist_cap), u64(n)) or {
+			return translate_memory_error(err)
+		}
+		if cells > u64(max_int) || !memory.check_array_metadata_cap(int(cells), u64(sizeof(f64))) {
+			return errors.new_literal(err_overflow, .invalid_input, 'L-BFGS history buffer overflows')
+		}
+		int(cells)
+	} else {
+		0
+	}
+	mut s_hist := []f64{len: hist_cells}
+	mut y_hist := []f64{len: hist_cells}
+	mut rho_hist := []f64{len: hist_cap}
+	mut alpha_hist := []f64{len: hist_cap}
+	defer {
+		unsafe {
+			s_hist.free()
+			y_hist.free()
+			rho_hist.free()
+			alpha_hist.free()
+		}
+	}
+	mut hist_head := 0
+	mut hist_count := 0
+	mut gamma_scale := 1.0
+
+	mut evals := 1
+	mut f := obj.eval_fn(x, mut g, obj.user_data) or {
+		errors.destroy_error(err)
+		return Solution{
+			stat:   .numerical_failure
+			n_vars: n
+			evals:  evals
+			valid:  true
+		}
+	}
+	if !math.is_finite(f) {
+		return Solution{
+			stat:   .numerical_failure
+			n_vars: n
+			evals:  evals
+			valid:  true
+		}
+	}
+	for gi in g {
+		if !math.is_finite(gi) {
+			return Solution{
+				stat:   .numerical_failure
+				n_vars: n
+				evals:  evals
+				valid:  true
+			}
+		}
+	}
+
+	mut iters := 0
+	mut has_prev_step := false
+	mut dual_res := proj_grad_inf_norm(obj, x, g)!
+
+	for {
+		stopped, sol := check_cont_ctx(ctx, n, iters, evals, dual_res)!
+		if stopped {
+			return sol
+		}
+		dual_res = proj_grad_inf_norm(obj, x, g)!
+		if dual_res <= cfg.grad_tol {
+			primal_res := box_violation(obj, x)!
+			return build_cont_primal_solution(.optimal, x, f, iters, evals, primal_res,
+				dual_res)
+		}
+		if iters >= cfg.max_iterations || evals >= cfg.max_evals {
+			break
+		}
+
+		mut alpha_init := cfg.initial_step
+		if cfg.method == .gradient_descent {
+			for i := 0; i < n; i++ {
+				d[i] = -g[i]
+			}
+			if has_prev_step {
+				mut ss := 0.0
+				mut sy := 0.0
+				for i := 0; i < n; i++ {
+					ss += s_vec[i] * s_vec[i]
+					sy += s_vec[i] * y_vec[i]
+				}
+				if sy > 1e-14 * ss && ss > 0.0 {
+					mut bb := ss / sy
+					if bb < 1e-12 {
+						bb = 1e-12
+					} else if bb > 1e12 {
+						bb = 1e12
+					}
+					alpha_init = bb
+				}
+			}
+		} else {
+			// L-BFGS two-loop recursion.
+			for i := 0; i < n; i++ {
+				d[i] = g[i]
+			}
+			for k := 0; k < hist_count; k++ {
+				slot := (hist_head - 1 - k + hist_cap) % hist_cap
+				off := slot * n
+				mut q_dot := 0.0
+				for i := 0; i < n; i++ {
+					q_dot += s_hist[off + i] * d[i]
+				}
+				a := rho_hist[slot] * q_dot
+				alpha_hist[k] = a
+				for i := 0; i < n; i++ {
+					d[i] -= a * y_hist[off + i]
+				}
+			}
+			for i := 0; i < n; i++ {
+				d[i] *= gamma_scale
+			}
+			for k := hist_count - 1; k >= 0; k-- {
+				slot := (hist_head - 1 - k + hist_cap) % hist_cap
+				off := slot * n
+				mut y_dot := 0.0
+				for i := 0; i < n; i++ {
+					y_dot += y_hist[off + i] * d[i]
+				}
+				beta := rho_hist[slot] * y_dot
+				diff := alpha_hist[k] - beta
+				for i := 0; i < n; i++ {
+					d[i] += diff * s_hist[off + i]
+				}
+			}
+			mut gd := 0.0
+			for i := 0; i < n; i++ {
+				d[i] = -d[i]
+				gd += g[i] * d[i]
+			}
+			if !math.is_finite(gd) || gd >= 0.0 {
+				for i := 0; i < n; i++ {
+					d[i] = -g[i]
+				}
+			}
+		}
+
+		// Line search: Wolfe bracket-and-bisect for L-BFGS, Armijo backtracking for projected GD.
+		mut alpha := alpha_init
+		mut accepted := false
+		mut f_trial := f
+		mut step_inf := 0.0
+		mut cb_failed := false
+		if cfg.method == .lbfgs {
+			mut alpha_lo := 0.0
+			mut alpha_hi := math.inf(1)
+			mut has_armijo := false
+			mut f_best := f
+			mut gd := 0.0
+			for i := 0; i < n; i++ {
+				gd += g[i] * d[i]
+			}
+			for bt := 0; bt < 32; bt++ {
+				stopped_bt, sol_bt := check_cont_ctx(ctx, n, iters, evals, dual_res)!
+				if stopped_bt {
+					return sol_bt
+				}
+				if evals >= cfg.max_evals {
+					break
+				}
+				step_inf = 0.0
+				mut trial_coords_finite := true
+				for i := 0; i < n; i++ {
+					xi := x[i] + alpha * d[i]
+					if !math.is_finite(xi) {
+						trial_coords_finite = false
+						break
+					}
+					x_trial[i] = xi
+					ad := math.abs(xi - x[i])
+					if ad > step_inf {
+						step_inf = ad
+					}
+				}
+				if !trial_coords_finite {
+					alpha_hi = alpha
+					alpha = if alpha_lo == 0.0 {
+						alpha * cfg.backtrack_ratio
+					} else {
+						0.5 * (alpha_lo + alpha_hi)
+					}
+					if !math.is_finite(alpha) || alpha < 1e-16 {
+						break
+					}
+					continue
+				}
+				if bt > 0 && step_inf <= cfg.step_tol {
+					break
+				}
+				evals++
+				mut trial_ok := true
+				f_trial = obj.eval_fn(x_trial, mut g_trial, obj.user_data) or {
+					errors.destroy_error(err)
+					cb_failed = true
+					trial_ok = false
+					0.0
+				}
+				if cb_failed {
+					break
+				}
+				if !math.is_finite(f_trial) {
+					trial_ok = false
+				} else {
+					for gi in g_trial {
+						if !math.is_finite(gi) {
+							trial_ok = false
+							break
+						}
+					}
+				}
+				if !trial_ok || f_trial > f + cfg.armijo_c1 * alpha * gd {
+					alpha_hi = alpha
+					alpha = if alpha_lo == 0.0 {
+						alpha * cfg.backtrack_ratio
+					} else {
+						0.5 * (alpha_lo + alpha_hi)
+					}
+					if alpha < 1e-16 {
+						break
+					}
+					continue
+				}
+				// Armijo satisfied; check weak Wolfe curvature condition.
+				mut gd_trial := 0.0
+				for i := 0; i < n; i++ {
+					gd_trial += g_trial[i] * d[i]
+				}
+				if gd_trial >= 0.9 * gd {
+					accepted = true
+					break
+				}
+				alpha_lo = alpha
+				has_armijo = true
+				f_best = f_trial
+				for i := 0; i < n; i++ {
+					s_vec[i] = x_trial[i]
+					y_vec[i] = g_trial[i]
+				}
+				if math.is_inf(alpha_hi, 1) {
+					alpha *= 2.0
+				} else {
+					alpha = 0.5 * (alpha_lo + alpha_hi)
+				}
+				if !math.is_inf(alpha_hi, 1) && (alpha_hi - alpha_lo) < 1e-15 {
+					break
+				}
+			}
+			if !cb_failed && !accepted && has_armijo {
+				accepted = true
+				f_trial = f_best
+				step_inf = 0.0
+				for i := 0; i < n; i++ {
+					x_trial[i] = s_vec[i]
+					g_trial[i] = y_vec[i]
+					ad := math.abs(x_trial[i] - x[i])
+					if ad > step_inf {
+						step_inf = ad
+					}
+				}
+			}
+		} else {
+			for bt := 0; bt < 64; bt++ {
+				stopped_bt, sol_bt := check_cont_ctx(ctx, n, iters, evals, dual_res)!
+				if stopped_bt {
+					return sol_bt
+				}
+				if evals >= cfg.max_evals {
+					break
+				}
+				mut pred_dot := 0.0
+				step_inf = 0.0
+				mut trial_coords_finite := true
+				for i := 0; i < n; i++ {
+					mut xi := x[i] + alpha * d[i]
+					if !math.is_finite(xi) {
+						trial_coords_finite = false
+						break
+					}
+					if obj.bounded {
+						li := obj.lowers.at(i) or { return translate_memory_error(err) }
+						ui := obj.uppers.at(i) or { return translate_memory_error(err) }
+						xi = clamp_box_val(xi, li, ui)
+					}
+					if !math.is_finite(xi) {
+						trial_coords_finite = false
+						break
+					}
+					x_trial[i] = xi
+					diff := xi - x[i]
+					pred_dot += g[i] * diff
+					ad := math.abs(diff)
+					if ad > step_inf {
+						step_inf = ad
+					}
+				}
+				if !trial_coords_finite {
+					alpha *= cfg.backtrack_ratio
+					if !math.is_finite(alpha) || alpha < 1e-16 {
+						break
+					}
+					continue
+				}
+				if bt > 0 && step_inf <= cfg.step_tol {
+					break
+				}
+				evals++
+				mut trial_ok := true
+				f_trial = obj.eval_fn(x_trial, mut g_trial, obj.user_data) or {
+					errors.destroy_error(err)
+					cb_failed = true
+					trial_ok = false
+					0.0
+				}
+				if cb_failed {
+					break
+				}
+				if !math.is_finite(f_trial) {
+					trial_ok = false
+				} else {
+					for gi in g_trial {
+						if !math.is_finite(gi) {
+							trial_ok = false
+							break
+						}
+					}
+				}
+				if trial_ok && f_trial <= f + cfg.armijo_c1 * pred_dot {
+					accepted = true
+					break
+				}
+				alpha *= cfg.backtrack_ratio
+				if alpha < 1e-16 {
+					break
+				}
+			}
+		}
+
+		if cb_failed {
+			return Solution{
+				stat:     .numerical_failure
+				n_vars:   n
+				iters:    iters
+				evals:    evals
+				dual_res: dual_res
+				valid:    true
+			}
+		}
+		if !accepted {
+			if evals >= cfg.max_evals || dual_res <= cfg.approx_grad_tol {
+				break
+			}
+			return Solution{
+				stat:     .numerical_failure
+				n_vars:   n
+				iters:    iters
+				evals:    evals
+				dual_res: dual_res
+				valid:    true
+			}
+		}
+
+		mut sy := 0.0
+		mut yy := 0.0
+		mut ss := 0.0
+		for i := 0; i < n; i++ {
+			si := x_trial[i] - x[i]
+			yi := g_trial[i] - g[i]
+			s_vec[i] = si
+			y_vec[i] = yi
+			sy += si * yi
+			yy += yi * yi
+			ss += si * si
+			x[i] = x_trial[i]
+			g[i] = g_trial[i]
+		}
+		f = f_trial
+		iters++
+		has_prev_step = true
+
+		if cfg.method == .lbfgs && sy > 1e-14 * math.sqrt(ss * yy) && yy > 0.0 {
+			off := hist_head * n
+			for i := 0; i < n; i++ {
+				s_hist[off + i] = s_vec[i]
+				y_hist[off + i] = y_vec[i]
+			}
+			rho_hist[hist_head] = 1.0 / sy
+			gamma_scale = sy / yy
+			hist_head = (hist_head + 1) % hist_cap
+			if hist_count < hist_cap {
+				hist_count++
+			}
+		}
+
+		if step_inf <= cfg.step_tol {
+			stopped_end, sol_end := check_cont_ctx(ctx, n, iters, evals, dual_res)!
+			if stopped_end {
+				return sol_end
+			}
+			dual_res = proj_grad_inf_norm(obj, x, g)!
+			primal_res_st := box_violation(obj, x)!
+			if dual_res <= cfg.grad_tol {
+				return build_cont_primal_solution(.optimal, x, f, iters, evals, primal_res_st,
+					dual_res)
+			}
+			if dual_res <= cfg.approx_grad_tol {
+				return build_cont_primal_solution(.approximate, x, f, iters, evals, primal_res_st,
+					dual_res)
+			}
+			if iters < cfg.max_iterations && evals < cfg.max_evals {
+				return Solution{
+					stat:       .numerical_failure
+					n_vars:     n
+					iters:      iters
+					evals:      evals
+					primal_res: primal_res_st
+					dual_res:   dual_res
+					valid:      true
+				}
+			}
+			break
+		}
+	}
+
+	stopped_final, sol_final := check_cont_ctx(ctx, n, iters, evals, dual_res)!
+	if stopped_final {
+		return sol_final
+	}
+	dual_res = proj_grad_inf_norm(obj, x, g)!
+	primal_res := box_violation(obj, x)!
+	if dual_res <= cfg.grad_tol {
+		return build_cont_primal_solution(.optimal, x, f, iters, evals, primal_res,
+			dual_res)
+	}
+	if dual_res <= cfg.approx_grad_tol {
+		return build_cont_primal_solution(.approximate, x, f, iters, evals, primal_res,
+			dual_res)
+	}
+	return Solution{
+		stat:       .iteration_limit
+		n_vars:     n
+		iters:      iters
+		evals:      evals
+		primal_res: primal_res
+		dual_res:   dual_res
+		valid:      true
+	}
 }

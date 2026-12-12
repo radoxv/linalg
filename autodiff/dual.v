@@ -148,26 +148,36 @@ pub fn (d Dual) cos() Dual {
 	}
 }
 
-// tanh returns tanh(d).
+// tanh returns tanh(d) with cancellation-free derivative for large |val|.
 pub fn (d Dual) tanh() Dual {
 	t := math.tanh(d.val)
+	dt := if math.abs(d.val) <= 1.0 {
+		1.0 - t * t
+	} else {
+		e2 := math.exp(-2.0 * math.abs(d.val))
+		denom := 1.0 + e2
+		4.0 * e2 / (denom * denom)
+	}
 	return Dual{
 		val:   t
-		deriv: (1.0 - t * t) * d.deriv
+		deriv: dt * d.deriv
 	}
 }
 
-// sigmoid returns 1 / (1 + exp(-d)) evaluated stably for positive and negative val.
+// sigmoid returns 1 / (1 + exp(-d)) evaluated stably for positive and negative val
+// with cancellation-free derivative exp(-|val|) / (1 + exp(-|val|))^2.
 pub fn (d Dual) sigmoid() Dual {
+	e_neg := math.exp(-math.abs(d.val))
+	denom := 1.0 + e_neg
 	s := if d.val >= 0.0 {
-		1.0 / (1.0 + math.exp(-d.val))
+		1.0 / denom
 	} else {
-		e := math.exp(d.val)
-		e / (1.0 + e)
+		e_neg / denom
 	}
+	ds := e_neg / (denom * denom)
 	return Dual{
 		val:   s
-		deriv: s * (1.0 - s) * d.deriv
+		deriv: ds * d.deriv
 	}
 }
 
@@ -213,9 +223,14 @@ pub fn (d Dual) pow(exp Dual) !Dual {
 	}
 	v := math.pow(d.val, exp.val)
 	ln_b := math.log(d.val)
+	db := if math.is_finite(v) && v != 0.0 {
+		exp.val * (v / d.val)
+	} else {
+		exp.val * math.pow(d.val, exp.val - 1.0)
+	}
 	return Dual{
 		val:   v
-		deriv: v * (exp.deriv * ln_b + exp.val * d.deriv / d.val)
+		deriv: db * d.deriv + v * ln_b * exp.deriv
 	}
 }
 
@@ -276,35 +291,98 @@ pub type VectorDualFn = fn ([]Dual, voidptr) !Dual
 
 // derivative evaluates f(x) and f'(x) in one forward pass under explicit nan_policy.
 pub fn derivative(f ScalarDualFn, x f64, user_data voidptr, nan_policy kernels.NanPolicy) !Dual {
-	_ = f
-	_ = x
-	_ = user_data
 	if nan_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if f == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'nil callback in derivative')
+	}
+	if nan_policy == .reject && !math.is_finite(x) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite x under reject policy')
+	}
+	res := f(dual_var(x), user_data) or { return translate_callback_error(err) }
+	if nan_policy == .reject && !res.is_finite() {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dual result under reject policy')
+	}
+	return res
 }
 
 // directional_derivative computes f(x) and nabla f(x) . direction in one forward pass.
 pub fn directional_derivative(f VectorDualFn, x []f64, direction []f64, user_data voidptr, nan_policy kernels.NanPolicy) !Dual {
-	_ = f
-	_ = x
-	_ = direction
-	_ = user_data
 	if nan_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if f == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'nil callback in directional_derivative')
+	}
+	if x.len == 0 || x.len != direction.len {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'empty or mismatched x and direction lengths')
+	}
+	if nan_policy == .reject {
+		for i := 0; i < x.len; i++ {
+			if !math.is_finite(x[i]) || !math.is_finite(direction[i]) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite x or direction under reject policy')
+			}
+		}
+	}
+	mut args := []Dual{len: x.len}
+	defer {
+		unsafe { args.free() }
+	}
+	for i := 0; i < x.len; i++ {
+		args[i] = dual(x[i], direction[i])
+	}
+	res := f(args, user_data) or { return translate_callback_error(err) }
+	if nan_policy == .reject && !res.is_finite() {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite directional derivative under reject policy')
+	}
+	return res
 }
 
 // gradient_forward_into computes nabla f(x) via n forward passes into dst, returning f(x) (error-atomic).
 pub fn gradient_forward_into(f VectorDualFn, x []f64, mut dst []f64, user_data voidptr, nan_policy kernels.NanPolicy) !f64 {
-	_ = f
-	_ = x
-	_ = dst
-	_ = user_data
 	if nan_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if f == unsafe { nil } {
+		return errors.new_literal(err_nil_callback, .invalid_input, 'nil callback in gradient_forward_into')
+	}
+	if x.len == 0 || x.len != dst.len {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'empty or mismatched x and dst lengths')
+	}
+	if nan_policy == .reject {
+		for v in x {
+			if !math.is_finite(v) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite x under reject policy')
+			}
+		}
+	}
+	mut args := []Dual{len: x.len}
+	mut grad_tmp := []f64{len: x.len}
+	defer {
+		unsafe {
+			args.free()
+			grad_tmp.free()
+		}
+	}
+	for j := 0; j < x.len; j++ {
+		args[j] = dual_const(x[j])
+	}
+	mut f_val := 0.0
+	for i := 0; i < x.len; i++ {
+		args[i] = dual_var(x[i])
+		res := f(args, user_data) or { return translate_callback_error(err) }
+		args[i] = dual_const(x[i])
+		if nan_policy == .reject && !res.is_finite() {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite forward gradient under reject policy')
+		}
+		if i == 0 {
+			f_val = res.val
+		}
+		grad_tmp[i] = res.deriv
+	}
+	for i := 0; i < x.len; i++ {
+		dst[i] = grad_tmp[i]
+	}
+	return f_val
 }

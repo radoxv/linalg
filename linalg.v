@@ -30,8 +30,6 @@ pub const err_limit_exceeded = 190012
 pub const err_unsupported_device = 190013
 pub const err_internal = 190014
 
-const err_phase3_unimplemented = 194999
-
 // NormKind selects the vector or matrix norm. Zero value .unset fails closed.
 pub enum NormKind {
 	unset

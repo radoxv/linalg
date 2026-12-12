@@ -25,7 +25,16 @@ pub const err_internal = 191013
 // max_fft_len is the explicit upper bound for representable Bluestein padded FFT workspaces.
 pub const max_fft_len = 1 << 24
 
-const err_phase3_unimplemented = 194999
+fn slices_overlap_bytes[T](a []T, b []T) bool {
+	if a.len == 0 || b.len == 0 {
+		return false
+	}
+	a_start := u64(a.data)
+	b_start := u64(b.data)
+	a_last := a_start + u64(a.len) * u64(sizeof(T)) - 1
+	b_last := b_start + u64(b.len) * u64(sizeof(T)) - 1
+	return a_start <= b_last && b_start <= a_last
+}
 
 // Complex represents an IEEE-754 f64 complex number (re + i * im).
 pub struct Complex {

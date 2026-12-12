@@ -82,7 +82,57 @@ mut:
 // every polyphase branch to unity DC gain.
 pub fn new_resampler(cfg ResamplerConfig) !Resampler {
 	cfg.validate()!
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	g := gcd_int(cfg.up, cfg.down)
+	ru := cfg.up / g
+	rd := cfg.down / g
+	tpp := cfg.taps_per_phase
+	out_rate := (cfg.in_rate_hz / f64(rd)) * f64(ru)
+	mut r := Resampler{
+		in_rate:  cfg.in_rate_hz
+		out_rate: out_rate
+		up_val:   ru
+		down_val: rd
+		tpp:      tpp
+		nan_pol:  cfg.nan_policy
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			r.destroy()
+		}
+	}
+	total := ru * tpp
+	r.phases = memory.buffer[f64](total) or { return translate_memory_error(err) }
+	r.history = memory.buffer[f64](tpp) or { return translate_memory_error(err) }
+	r.history.fill(0.0) or { return translate_memory_error(err) }
+	fc := if ru < rd { 0.5 / f64(rd) } else { 0.5 / f64(ru) }
+	mid := f64(total - 1) * 0.5
+	for p := 0; p < ru; p++ {
+		mut branch_sum := 0.0
+		for k := 0; k < tpp; k++ {
+			idx := p + k * ru
+			w := compute_window_value(idx, total, cfg.window_kind, .symmetric)
+			m := f64(idx) - mid
+			sinc := if m == 0.0 {
+				2.0 * fc
+			} else {
+				math.sin(2.0 * math.pi * fc * m) / (math.pi * m)
+			}
+			val := w * sinc
+			r.phases.set(p * tpp + k, val) or { return translate_memory_error(err) }
+			branch_sum += val
+		}
+		if branch_sum == 0.0 || !math.is_finite(branch_sum) {
+			return errors.new_literal(err_invalid_length, .invalid_input, 'polyphase branch has zero or non-finite sum')
+		}
+		for k := 0; k < tpp; k++ {
+			v := r.phases.at(p * tpp + k) or { return translate_memory_error(err) }
+			r.phases.set(p * tpp + k, v / branch_sum) or { return translate_memory_error(err) }
+		}
+	}
+	r.valid = true
+	ok = true
+	return r
 }
 
 // is_valid reports whether r holds an initialized Resampler.
@@ -133,7 +183,36 @@ pub fn (r &Resampler) max_output_len(input_len int) !int {
 	if input_len < 0 {
 		return errors.new_literal(err_invalid_length, .invalid_input, 'input_len must be non-negative')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if input_len == 0 {
+		return 0
+	}
+	in_u := u64(input_len)
+	up_u := u64(r.up_val)
+	down_u := u64(r.down_val)
+	phase_u := u64(r.phase)
+	// Decompose input_len = q * down + rem so representable downsampled output counts
+	// (e.g. max_int at 3/7) never spuriously overflow intermediate input_len * up.
+	q := in_u / down_u
+	rem := in_u % down_u
+	base := memory.checked_mul_u64(q, up_u) or { return translate_memory_error(err) }
+	rem_ticks := memory.checked_mul_u64(rem, up_u) or { return translate_memory_error(err) }
+	mut out_u64 := u64(0)
+	if rem_ticks > phase_u {
+		extra := u64(1) + (rem_ticks - u64(1) - phase_u) / down_u
+		out_u64 = memory.checked_add_u64(base, extra) or { return translate_memory_error(err) }
+	} else {
+		// Need 1 + floor((q * down * up - deficit) / down) = q * up + 1 - ceil(deficit / down).
+		deficit := phase_u - rem_ticks + u64(1)
+		borrow := u64(1) + (deficit - u64(1)) / down_u
+		if borrow > base + u64(1) {
+			return 0
+		}
+		out_u64 = base + u64(1) - borrow
+	}
+	if out_u64 > u64(max_int) {
+		return errors.new_literal(err_overflow, .invalid_input, 'resampler output length overflows int')
+	}
+	return int(out_u64)
 }
 
 // push_into streams input samples through the polyphase bank into strictly disjoint dst,
@@ -141,12 +220,81 @@ pub fn (r &Resampler) max_output_len(input_len int) !int {
 // if dst.len < max_output_len(input.len), or err_overlap_denied if input aliases dst,
 // without mutating internal phase/history or dst.
 pub fn (mut r Resampler) push_into(input []f64, mut dst []f64) !int {
-	_ = input
-	_ = dst
 	if !r.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized Resampler')
 	}
-	return errors.new_literal(err_phase3_unimplemented, .unsupported, 'unimplemented in phase-3 interface')
+	if slices_overlap_bytes(input, dst) {
+		return errors.new_literal(err_overlap_denied, .conflict, 'overlapping resampler input and dst denied')
+	}
+	needed := r.max_output_len(input.len)!
+	if dst.len < needed {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'resampler dst shorter than max_output_len')
+	}
+	if r.nan_pol == .reject {
+		for v in input {
+			if !math.is_finite(v) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite resampler input sample')
+			}
+		}
+	}
+	if input.len == 0 {
+		return 0
+	}
+	mut saved_history := r.history.clone() or { return translate_memory_error(err) }
+	defer {
+		saved_history.destroy()
+	}
+	saved_head := r.head
+	saved_phase := r.phase
+	buf_len := if needed > 0 { needed } else { 1 }
+	mut tmp := memory.buffer[f64](buf_len) or { return translate_memory_error(err) }
+	defer {
+		tmp.destroy()
+	}
+	pv := r.phases.as_view() or { return translate_memory_error(err) }
+	mut hv := r.history.as_mut_view() or { return translate_memory_error(err) }
+	mut phase_u := u64(r.phase)
+	up_u := u64(r.up_val)
+	down_u := u64(r.down_val)
+	mut out_idx := 0
+	unsafe {
+		phases := &f64(pv.raw_ptr())
+		mut hist := &f64(hv.raw_mut_ptr())
+		for i := 0; i < input.len; i++ {
+			old_head := r.head
+			hist[old_head] = input[i]
+			r.head = (old_head + 1) % r.tpp
+			for phase_u < up_u {
+				mut acc := 0.0
+				base := int(phase_u) * r.tpp
+				for k := 0; k < r.tpp; k++ {
+					h_idx := (old_head + r.tpp - k) % r.tpp
+					acc += phases[base + k] * hist[h_idx]
+				}
+				if r.nan_pol == .reject && !math.is_finite(acc) {
+					r.head = saved_head
+					r.phase = saved_phase
+					saved_history.copy_into(mut hv, .forbid_overlap) or {
+						errors.destroy_error(err)
+					}
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite resampler output')
+				}
+				tmp.set(out_idx, acc) or { return translate_memory_error(err) }
+				out_idx++
+				phase_u += down_u
+			}
+			phase_u -= up_u
+		}
+	}
+	r.phase = int(phase_u)
+	tv := tmp.as_view() or { return translate_memory_error(err) }
+	unsafe {
+		ptr := &f64(tv.raw_ptr())
+		for i := 0; i < out_idx; i++ {
+			dst[i] = ptr[i]
+		}
+	}
+	return out_idx
 }
 
 // reset zeroes internal input history and resets the polyphase accumulator to 0.

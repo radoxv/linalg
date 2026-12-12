@@ -22,8 +22,6 @@ pub const err_nil_callback = 192012
 pub const err_callback_failed = 192013
 pub const err_internal = 192014
 
-const err_phase3_unimplemented = 194999
-
 // Sense selects optimization direction. Zero value .unset fails closed.
 pub enum Sense {
 	unset

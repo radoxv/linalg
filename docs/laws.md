@@ -25,7 +25,7 @@ must never reuse SUT internals to compute expected values.
 | Window symmetry & endpoints | `.symmetric` windows satisfy $w[i] == w[N - 1 - i]$ ($N \ge 1$); `.periodic` length-$N$ window equals the first $N$ samples of `.symmetric` length-$(N+1)$ for all $N \ge 2$ (`N == 1` yields `[1.0]`) | $N \ge 1$ |
 | FIR linearity & reset idempotence | `FIR(a*x + b*y) ≈ a*FIR(x) + b*FIR(y)` from zero state; processing after `reset()` reproduces fresh-filter output identically | Finite taps and samples |
 | IIR BIBO stability gate | Schur-Cohn validation on $Q(w) = P(r w) / (a_0 r^m)$ ($r = 1 - \text{margin}$) accepts filters with $\max |p_k| < r$ and fails closed on any pole $|p_k| \ge r$, $a_0 = 0$, or non-finite recursion; accepted IIR filters have bounded impulse response | Finite coeffs, `margin` $\in (0, 1)$ |
-| Resampler DC gain, anti-aliasing & chunk invariance | Steady-state unit DC output converges to $1.0$; above-output-Nyquist tones are attenuated when downsampling; streaming one chunk vs split sub-chunks produces identical output sample-for-sample | Positive rational `up / down`, finite samples |
+| Resampler DC gain, anti-aliasing & chunk invariance | Steady-state unit DC output converges to $1.0$; above-output-Nyquist tones are attenuated when downsampling with low-pass polyphase filters (`taps_per_phase >= 8`, smooth window); streaming one chunk vs split sub-chunks produces identical output sample-for-sample | Positive rational `up / down`, finite samples, anti-aliasing for multi-tap low-pass configurations |
 
 ## Submodule `linalg.optimize` Laws
 
