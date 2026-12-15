@@ -12,7 +12,7 @@ import memory
 import tensor
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // Local stable error codes for root module linalg (190000..190999).
 pub const err_invalid_policy = 190001
