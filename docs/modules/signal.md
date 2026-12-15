@@ -3,7 +3,8 @@
 Import: `import linalg.signal`
 
 Digital signal processing submodule (V6 `signal` P2 surface). Provides `Complex`,
-reusable `FftPlan` (radix-2 Cooley-Tukey and arbitrary-length Bluestein chirp-z),
+reusable `FftPlan` (radix-2 Cooley-Tukey, Stockham mixed-radix 2/3/5 for all
+5-smooth lengths, and arbitrary-length Bluestein chirp-z fallback),
 explicit periodic/symmetric `Window`, stateful `FirFilter`, Schur-Cohn
 BIBO-stability-verified `IirFilter`, and polyphase rational FIR `Resampler`.
 
@@ -43,11 +44,11 @@ BIBO-stability-verified `IirFilter`, and polyphase rational FIR `Resampler`.
 - `pub struct FftConfig { pub: len int, sample_rate_hz f64, direction FftDirection, normalization FftNormalization, nan_policy kernels.NanPolicy }`
   - `validate() !` rejects `len <= 0` (`err_invalid_length`), `len > max_fft_len` (`err_limit_exceeded`), non-finite or `<= 0` `sample_rate_hz`, and any `.unset` enum.
 - `FftPlan` (single owner; idempotent `destroy()`):
-  - `new_fft_plan(cfg FftConfig) !FftPlan` (uses exact radix-2 Cooley-Tukey when `len` is a power of two, and $O(N \log N)$ Bluestein chirp-z with precomputed twiddles and scratch for all other positive lengths).
+  - `new_fft_plan(cfg FftConfig) !FftPlan` (uses exact in-place radix-2 Cooley-Tukey when `len` is a power of two, Stockham auto-sort mixed-radix `2 / 3 / 5` Cooley-Tukey when `len` is `5-smooth` ($N = 2^a \cdot 3^b \cdot 5^c$), and $O(N \log N)$ Bluestein chirp-z with precomputed twiddles and scratch for all other positive lengths).
   - `is_valid() bool`, `len() int`, `sample_rate_hz() f64`, `direction() FftDirection`, `normalization() FftNormalization`, `bin_freq_hz(bin int) !f64` (overflow-safe `(f64(signed_bin) / f64(len)) * sample_rate_hz` in `[-fs/2, fs/2)` for `0 <= bin < len`).
-  - `transform_into(input []Complex, mut dst []Complex, alias memory.AliasPolicy) !` (0 heap allocations per call; `.allow_overlap` stages safely through internal scratch so both exact in-place and shifted slice overlaps are supported; error-atomic).
-  - `transform_real_into(samples []f64, mut dst []Complex) !` (requires `direction() == .forward`, failing with `err_invalid_policy` on `.inverse`; 0 heap allocations per call; error-atomic).
-  - `transform_tensor_into(samples tensor.TensorView[f64], mut dst []Complex) !` (requires 1D CPU tensor view and `direction() == .forward`; 0 heap allocations per call; error-atomic).
+  - `transform_into(input []Complex, mut dst []Complex, alias memory.AliasPolicy) !` (0 heap allocations per successful call; `.allow_overlap` stages safely through internal scratch so both exact in-place and shifted slice overlaps are supported; error-atomic).
+  - `transform_real_into(samples []f64, mut dst []Complex) !` (requires `direction() == .forward`, failing with `err_invalid_policy` on `.inverse`; 0 heap allocations per successful call; error-atomic).
+  - `transform_tensor_into(samples tensor.TensorView[f64], mut dst []Complex) !` (requires 1D CPU tensor view and `direction() == .forward`; 0 heap allocations per successful call; error-atomic).
   - `destroy()`.
 
 ## `Window` (`signal/window.v`)

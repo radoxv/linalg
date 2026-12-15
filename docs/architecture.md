@@ -23,9 +23,10 @@ a universal numeric supertype or duplicating lower-layer containers.
   `tensor.TensorView[f64]`, and `tensor.TensorMutView[f64]` backed by
   `memory.Buffer[f64]` and delegates inner products and compensated reductions
   to `tensor` and `kernels`.
-- **`linalg.signal`:** owns `Complex`, reusable `FftPlan` (radix-2 Cooley-Tukey
-  and Bluestein chirp-z), `Window`, `FirFilter`, `IirFilter` (Schur-Cohn BIBO
-  stability verification), and polyphase FIR `Resampler`.
+- **`linalg.signal`:** owns `Complex`, reusable `FftPlan` (radix-2 and
+  5-smooth mixed-radix 2/3/5 Cooley-Tukey with Bluestein chirp-z fallback),
+  `Window`, `FirFilter`, `IirFilter` (Schur-Cohn BIBO stability verification),
+  and polyphase FIR `Resampler`.
 - **`linalg.optimize`:** owns two-phase Simplex LP (`Problem`, `Solver`,
   `Solution`, `VarId`) and continuous optimization (`Objective`, Barzilai-Borwein
   projected gradient, L-BFGS) with cooperative cancellation and monotonic
@@ -51,7 +52,7 @@ a universal numeric supertype or duplicating lower-layer containers.
 
 ## Design Boundaries
 
-- **Pure-V baselines first:** v0.1.0 ships deterministic pure-V algorithms
+- **Pure-V baselines first:** v0.1.x ships deterministic pure-V algorithms
   with zero external C library linkage (no BLAS/LAPACK, FFTW, or HiGHS FFI).
   External provider adapters may be added later behind explicit opt-in
   boundaries without changing the core value/error contracts.

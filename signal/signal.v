@@ -1,6 +1,7 @@
 // Module signal provides explicit-policy digital signal processing for radoxv/linalg:
-// Complex arithmetic, reusable radix-2/Bluestein FftPlan, periodic/symmetric Window,
-// stateful FirFilter, Schur-Cohn BIBO-checked IirFilter, and polyphase FIR Resampler.
+// Complex arithmetic, reusable radix-2/mixed-radix (2/3/5)/Bluestein FftPlan,
+// periodic/symmetric Window, stateful FirFilter, Schur-Cohn BIBO-checked IirFilter,
+// and polyphase FIR Resampler.
 module signal
 
 import base.errors

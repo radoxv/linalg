@@ -20,7 +20,7 @@ must never reuse SUT internals to compute expected values.
 
 | Law | Statement | Domain & Limits |
 | --- | --- | --- |
-| FFT vs direct DFT refinement | Both radix-2 Cooley-Tukey and Bluestein arbitrary-$N$ `FftPlan` match an independent $O(N^2)$ direct DFT reference for power-of-two, prime, and composite lengths | $1 \le N \le \text{max\_fft\_len}$, finite `Complex` inputs |
+| FFT vs direct DFT refinement | Radix-2 Cooley-Tukey, 5-smooth mixed-radix `2/3/5` Cooley-Tukey, and Bluestein arbitrary-$N$ `FftPlan` all match an independent $O(N^2)$ direct DFT reference for power-of-two, 5-smooth, prime, and non-5-smooth composite lengths | $1 \le N \le \text{max\_fft\_len}$, finite `Complex` inputs |
 | FFT round-trip & Parseval conservation | `IFFT(FFT(x)) ≈ x` under `.backward` and `.ortho`; under `.ortho`, $\sum |X_k|^2 \approx \sum |x_n|^2$ (energy conservation) | $N \ge 1$, finite inputs |
 | Window symmetry & endpoints | `.symmetric` windows satisfy $w[i] == w[N - 1 - i]$ ($N \ge 1$); `.periodic` length-$N$ window equals the first $N$ samples of `.symmetric` length-$(N+1)$ for all $N \ge 2$ (`N == 1` yields `[1.0]`) | $N \ge 1$ |
 | FIR linearity & reset idempotence | `FIR(a*x + b*y) ≈ a*FIR(x) + b*FIR(y)` from zero state; processing after `reset()` reproduces fresh-filter output identically | Finite taps and samples |
