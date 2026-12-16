@@ -1197,3 +1197,566 @@ fn test_fft_mixed_radix_dispatch_aliasing_prescale_and_propagate() ! {
 	prop.transform_into(nan_in, mut nan_out, .forbid_overlap)!
 	assert !nan_out[0].is_finite()
 }
+
+fn test_fft_fir_config_zero_value_aliasing_flush_and_atomicity() ! {
+	// 1. recommended_fft_fir_size validation and power-of-two guarantees.
+	if _ := recommended_fft_fir_size(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_length
+		errors.destroy_error(err)
+	}
+	if _ := recommended_fft_fir_size(max_fft_len + 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	r64 := recommended_fft_fir_size(64)!
+	assert r64 == 256 && (r64 & (r64 - 1)) == 0
+	r1024 := recommended_fft_fir_size(1024)!
+	assert r1024 == 4096 && (r1024 & (r1024 - 1)) == 0
+	r_max := recommended_fft_fir_size(max_fft_len)!
+	assert r_max == max_fft_len
+
+	// 2. FftFirConfig fail-closed validation.
+	if _ := (FftFirConfig{}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_policy
+		errors.destroy_error(err)
+	}
+	taps4 := [0.5, 0.25, -0.125, 0.125]
+	taps_nan := [0.5, math.nan()]
+	empty_taps := []f64{}
+	defer {
+		unsafe {
+			taps4.free()
+			taps_nan.free()
+			empty_taps.free()
+		}
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 0.0
+		taps:           taps4
+		fft_size:       16
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_rate
+		errors.destroy_error(err)
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           empty_taps
+		fft_size:       16
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_length
+		errors.destroy_error(err)
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps_nan
+		fft_size:       16
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		fft_size:       12
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_length
+		errors.destroy_error(err)
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		fft_size:       2
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_length
+		errors.destroy_error(err)
+	}
+	if _ := (FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		fft_size:       max_fft_len * 2
+		nan_policy:     .reject
+	}).validate()
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 3. Zero-value and destroyed FftFirFilter fail closed; idempotent destroy.
+	mut zf := FftFirFilter{}
+	assert !zf.is_valid()
+	assert zf.order() == 0 && zf.tap_count() == 0 && zf.fft_size() == 0 && zf.block_size() == 0
+	assert zf.sample_rate_hz() == 0.0 && zf.group_delay_samples() == 0.0
+	mut d2 := [1.0, 2.0]
+	defer {
+		unsafe { d2.free() }
+	}
+	if _ := zf.process_into(d2, mut d2, .allow_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := zf.flush_into(mut d2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	zf.reset()
+	zf.destroy()
+	zf.destroy()
+
+	// 4. Degenerate M=1, fft_size=1 and M=4, fft_size=4 (block_size=1) edge cases.
+	taps1 := [2.5]
+	in3 := [1.0, -2.0, 4.0]
+	mut out3 := []f64{len: 3}
+	mut empty_dst := []f64{}
+	defer {
+		unsafe {
+			taps1.free()
+			in3.free()
+			out3.free()
+			empty_dst.free()
+		}
+	}
+	mut f1 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps1
+		fft_size:       1
+		nan_policy:     .reject
+	})!
+	defer {
+		f1.destroy()
+	}
+	assert f1.is_valid() && f1.order() == 0 && f1.tap_count() == 1 && f1.fft_size() == 1
+		&& f1.block_size() == 1
+	f1.process_into(in3, mut out3, .forbid_overlap)!
+	assert out3[0] == 2.5 && out3[1] == -5.0 && out3[2] == 10.0
+	f1.flush_into(mut empty_dst)!
+
+	// M=1 and M=2 at fft_size=2 (positive half-length=1 real-FFT path + flush_into).
+	taps2 := [0.6, -0.4]
+	defer {
+		unsafe { taps2.free() }
+	}
+	mut f1_fft2 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps1
+		fft_size:       2
+		nan_policy:     .reject
+	})!
+	defer {
+		f1_fft2.destroy()
+	}
+	f1_fft2.process_into(in3, mut out3, .forbid_overlap)!
+	assert out3[0] == 2.5 && out3[1] == -5.0 && out3[2] == 10.0
+
+	mut f2_fft2 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps2
+		fft_size:       2
+		nan_policy:     .reject
+	})!
+	defer {
+		f2_fft2.destroy()
+	}
+	mut ref2_fft2 := new_fir_filter(FirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps2
+		nan_policy:     .reject
+	})!
+	defer {
+		ref2_fft2.destroy()
+	}
+	mut o2_fft := []f64{len: 3}
+	defer {
+		unsafe { o2_fft.free() }
+	}
+	mut o2_ref := []f64{len: 3}
+	defer {
+		unsafe { o2_ref.free() }
+	}
+	mut t2_fft := [0.0]
+	defer {
+		unsafe { t2_fft.free() }
+	}
+	mut t2_ref := [0.0]
+	defer {
+		unsafe { t2_ref.free() }
+	}
+	z1 := [0.0]
+	defer {
+		unsafe { z1.free() }
+	}
+	f2_fft2.process_into(in3, mut o2_fft, .forbid_overlap)!
+	ref2_fft2.process_into(in3, mut o2_ref, .forbid_overlap)!
+	f2_fft2.flush_into(mut t2_fft)!
+	ref2_fft2.process_into(z1, mut t2_ref, .forbid_overlap)!
+	for i := 0; i < 3; i++ {
+		assert math.abs(o2_fft[i] - o2_ref[i]) <= 1e-12
+	}
+	assert math.abs(t2_fft[0] - t2_ref[0]) <= 1e-12
+
+	// M=4, fft_size=4 -> block_size=1, order=3 > block_size (exercises multi-block flush_into!).
+	mut f_blk1 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_blk1.destroy()
+	}
+	mut ref_blk1 := new_fir_filter(FirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		nan_policy:     .reject
+	})!
+	defer {
+		ref_blk1.destroy()
+	}
+	assert f_blk1.block_size() == 1 && f_blk1.order() == 3
+	mut o_fft := []f64{len: 3}
+	mut o_ref := []f64{len: 3}
+	mut tail_fft := []f64{len: 3}
+	mut tail_ref := []f64{len: 3}
+	zeros3 := [0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			o_fft.free()
+			o_ref.free()
+			tail_fft.free()
+			tail_ref.free()
+			zeros3.free()
+		}
+	}
+	f_blk1.process_into(in3, mut o_fft, .forbid_overlap)!
+	ref_blk1.process_into(in3, mut o_ref, .forbid_overlap)!
+	f_blk1.flush_into(mut tail_fft)!
+	ref_blk1.process_into(zeros3, mut tail_ref, .forbid_overlap)!
+	for i := 0; i < 3; i++ {
+		assert math.abs(o_fft[i] - o_ref[i]) <= 1e-12
+		assert math.abs(tail_fft[i] - tail_ref[i]) <= 1e-12
+	}
+	// Second flush_into is deterministically all zeros.
+	f_blk1.flush_into(mut tail_fft)!
+	for i := 0; i < 3; i++ {
+		assert math.abs(tail_fft[i]) <= 1e-15
+	}
+
+	// 5. Aliasing (.forbid_overlap & .allow_overlap in-place and shifted), flush length check,
+	//    NaN error atomicity (single-block & multi-block), and .propagate policy.
+	mut f8 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 48000.0
+		taps:           taps4
+		fft_size:       8
+		nan_policy:     .reject
+	})!
+	defer {
+		f8.destroy()
+	}
+	mut twin8 := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 48000.0
+		taps:           taps4
+		fft_size:       8
+		nan_policy:     .reject
+	})!
+	defer {
+		twin8.destroy()
+	}
+	mut dir8 := new_fir_filter(FirConfig{
+		sample_rate_hz: 48000.0
+		taps:           taps4
+		nan_policy:     .reject
+	})!
+	defer {
+		dir8.destroy()
+	}
+	assert f8.block_size() == 5 && f8.fft_size() == 8 && f8.group_delay_samples() == 1.5
+	prime := [1.5, -0.5, 2.0]
+	mut p_o1 := []f64{len: 3}
+	mut p_o2 := []f64{len: 3}
+	mut p_od := []f64{len: 3}
+	defer {
+		unsafe {
+			prime.free()
+			p_o1.free()
+			p_o2.free()
+			p_od.free()
+		}
+	}
+	f8.process_into(prime, mut p_o1, .forbid_overlap)!
+	twin8.process_into(prime, mut p_o2, .forbid_overlap)!
+	dir8.process_into(prime, mut p_od, .forbid_overlap)!
+
+	// Wrong flush_into length leaves dst and state unchanged.
+	mut bad_flush := [7.0, 8.0]
+	defer {
+		unsafe { bad_flush.free() }
+	}
+	if _ := f8.flush_into(mut bad_flush) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_length_mismatch
+		errors.destroy_error(err)
+	}
+	assert bad_flush[0] == 7.0 && bad_flush[1] == 8.0
+
+	// Multi-block NaN input (len=8 > block_size=5) leaves dst and internal history bit-for-bit unchanged.
+	bad_multi := [3.0, -1.0, 2.0, 4.0, -2.0, 1.0, math.nan(), 0.5]
+	mut dst_guard := []f64{len: 8, init: 9.5}
+	defer {
+		unsafe {
+			bad_multi.free()
+			dst_guard.free()
+		}
+	}
+	if _ := f8.process_into(bad_multi, mut dst_guard, .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	for v in dst_guard {
+		assert v == 9.5
+	}
+	// Continuation after error matches untouched twin8 and dir8.
+	mut cont := [0.75, -1.25, 0.5, 2.25, -0.25, 1.0, -0.75]
+	mut c_f8 := []f64{len: 7}
+	mut c_t8 := []f64{len: 7}
+	mut c_d8 := []f64{len: 7}
+	defer {
+		unsafe {
+			cont.free()
+			c_f8.free()
+			c_t8.free()
+			c_d8.free()
+		}
+	}
+	f8.process_into(cont, mut c_f8, .forbid_overlap)!
+	twin8.process_into(cont, mut c_t8, .forbid_overlap)!
+	dir8.process_into(cont, mut c_d8, .forbid_overlap)!
+	for i := 0; i < 7; i++ {
+		assert c_f8[i] == c_t8[i]
+		assert math.abs(c_f8[i] - c_d8[i]) <= 1e-12
+	}
+
+	// Shifted overlap: forbid rejected atomically, allow succeeds and matches dir8.
+	f8.reset()
+	dir8.reset()
+	mut ov_buf := [1.0, 2.0, -1.0, 3.0, 0.5, -2.0, 4.0, 0.0, 0.0]
+	mut dir_ov := []f64{len: 7}
+	defer {
+		unsafe {
+			ov_buf.free()
+			dir_ov.free()
+		}
+	}
+	dir8.process_into(ov_buf[0..7], mut dir_ov, .forbid_overlap)!
+	if _ := f8.process_into(ov_buf[0..7], mut ov_buf[2..9], .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overlap_denied
+		errors.destroy_error(err)
+	}
+	assert ov_buf[7] == 0.0 && ov_buf[8] == 0.0
+	f8.process_into(ov_buf[0..7], mut ov_buf[2..9], .allow_overlap)!
+	for i := 0; i < 7; i++ {
+		assert math.abs(ov_buf[i + 2] - dir_ov[i]) <= 1e-12
+	}
+
+	// Mid-stream output overflow on multi-block path under .reject rolls back history and dst
+	// (prime with distinct 2e-150 while block 1 ends with 1e-150 so missing rollback is detected!).
+	taps_big := [1e200, 1e200]
+	defer {
+		unsafe { taps_big.free() }
+	}
+	mut f_ovf := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps_big
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_ovf.destroy()
+	}
+	mut f_ovf_twin := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps_big
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_ovf_twin.destroy()
+	}
+	p_prime := [2e-150]
+	defer {
+		unsafe { p_prime.free() }
+	}
+	p_probe := [3e-150]
+	defer {
+		unsafe { p_probe.free() }
+	}
+	mut p_so1 := [0.0]
+	defer {
+		unsafe { p_so1.free() }
+	}
+	mut p_so2 := [0.0]
+	defer {
+		unsafe { p_so2.free() }
+	}
+	ovf_in := [1e-150, 1e-150, 1e-150, 1e200, 1e200]
+	defer {
+		unsafe { ovf_in.free() }
+	}
+	mut ovf_dst := []f64{len: 5, init: 4.25}
+	defer {
+		unsafe { ovf_dst.free() }
+	}
+	f_ovf.process_into(p_prime, mut p_so1, .forbid_overlap)!
+	f_ovf_twin.process_into(p_prime, mut p_so2, .forbid_overlap)!
+	if _ := f_ovf.process_into(ovf_in, mut ovf_dst, .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	for v in ovf_dst {
+		assert math.f64_bits(v) == math.f64_bits(4.25)
+	}
+	f_ovf.process_into(p_probe, mut p_so1, .forbid_overlap)!
+	f_ovf_twin.process_into(p_probe, mut p_so2, .forbid_overlap)!
+	assert math.f64_bits(p_so1[0]) == math.f64_bits(p_so2[0])
+
+	// Extreme magnitudes (1e308 inputs and 1e308 taps) preserve finite causal results via ldexp scaling.
+	taps_1 := [1.0]
+	defer {
+		unsafe { taps_1.free() }
+	}
+	mut f_huge_in := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps_1
+		fft_size:       2
+		nan_policy:     .reject
+	})!
+	defer {
+		f_huge_in.destroy()
+	}
+	huge_x := [1e308]
+	defer {
+		unsafe { huge_x.free() }
+	}
+	mut huge_y := [0.0]
+	defer {
+		unsafe { huge_y.free() }
+	}
+	f_huge_in.process_into(huge_x, mut huge_y, .forbid_overlap)!
+	assert math.is_finite(huge_y[0]) && huge_y[0] == 1e308
+
+	taps_308 := [1e308, 1e308]
+	defer {
+		unsafe { taps_308.free() }
+	}
+	mut f_huge_taps := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps_308
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_huge_taps.destroy()
+	}
+	tiny_x := [1e-200, 0.0]
+	defer {
+		unsafe { tiny_x.free() }
+	}
+	mut tiny_y := [0.0, 0.0]
+	defer {
+		unsafe { tiny_y.free() }
+	}
+	f_huge_taps.process_into(tiny_x, mut tiny_y, .forbid_overlap)!
+	assert math.abs(tiny_y[0] - 1e108) <= 1e96 && math.abs(tiny_y[1] - 1e108) <= 1e96
+
+	// .propagate policy preserves exact causality: samples before NaN are uncontaminated,
+	// and subsequent clean blocks recover finite exact parity with FirFilter once NaN exits overlap.
+	mut f_prop := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		fft_size:       8
+		nan_policy:     .propagate
+	})!
+	defer {
+		f_prop.destroy()
+	}
+	mut dir_prop := new_fir_filter(FirConfig{
+		sample_rate_hz: 1000.0
+		taps:           taps4
+		nan_policy:     .propagate
+	})!
+	defer {
+		dir_prop.destroy()
+	}
+	nan_seq := [1.0, math.nan(), 2.0, 3.0]
+	defer {
+		unsafe { nan_seq.free() }
+	}
+	mut nan_dst := []f64{len: 4}
+	defer {
+		unsafe { nan_dst.free() }
+	}
+	mut dir_nan_dst := []f64{len: 4}
+	defer {
+		unsafe { dir_nan_dst.free() }
+	}
+	f_prop.process_into(nan_seq, mut nan_dst, .forbid_overlap)!
+	dir_prop.process_into(nan_seq, mut dir_nan_dst, .forbid_overlap)!
+	assert math.is_finite(nan_dst[0]) && math.abs(nan_dst[0] - 0.5) <= 1e-12
+	assert math.is_nan(nan_dst[1]) && math.is_nan(nan_dst[2]) && math.is_nan(nan_dst[3])
+	// Feed clean follow-up block: sample 0 still sees NaN in history (order=3), samples 1..3 are finite.
+	clean_after := [1.0, 2.0, -1.0, 4.0]
+	defer {
+		unsafe { clean_after.free() }
+	}
+	mut after_fft := []f64{len: 4}
+	defer {
+		unsafe { after_fft.free() }
+	}
+	mut after_dir := []f64{len: 4}
+	defer {
+		unsafe { after_dir.free() }
+	}
+	f_prop.process_into(clean_after, mut after_fft, .forbid_overlap)!
+	dir_prop.process_into(clean_after, mut after_dir, .forbid_overlap)!
+	assert math.is_nan(after_fft[0]) && math.is_nan(after_dir[0])
+	for i := 1; i < 4; i++ {
+		assert math.is_finite(after_fft[i]) && math.abs(after_fft[i] - after_dir[i]) <= 1e-12
+	}
+}

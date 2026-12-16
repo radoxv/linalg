@@ -9,11 +9,11 @@ therefore declares explicit ownership, handle invalidation, and teardown rules.
 | Type | Ownership | Backing storage | Teardown under `-gc none` |
 | --- | --- | --- | --- |
 | `FactorConfig`, `GemmConfig`, `SolveReport`, `Complex`, `FftConfig`, `ResamplerConfig`, `ProblemLimits`, `LpSolverConfig`, `ContinuousConfig`, `Solver`, `VarId`, `Dual`, `Var`, `TapeConfig`, `GradientCheckConfig`, `GradientCheckReport` | Pure value (stack only) | Inline scalar fields | None required; freely copyable |
-| `FirConfig`, `IirConfig` | Borrowed input config | Caller-owned `[]f64` tap/coefficient slices (deep-copied by `new_fir_filter` / `new_iir_filter`) | Caller retains ownership of passed slices |
+| `FirConfig`, `FftFirConfig`, `IirConfig` | Borrowed input config | Caller-owned `[]f64` tap/coefficient slices (deep-copied / transformed by `new_fir_filter`, `new_fft_fir_filter`, `new_iir_filter`) | Caller retains ownership of passed slices |
 | `tensor.TensorView[f64]`, `tensor.TensorMutView[f64]`, `memory.View[f64]` | Non-owning view | Borrowed pointer + layout | None (no `destroy()`); raw borrow invalidated immediately when owner is destroyed or resized |
 | `LuFactor`, `QrFactor`, `CholeskyFactor` | Single owner | `memory.Buffer[f64]` (and `memory.Buffer[int]` pivots/col_perm) | Call `mut f.destroy()` once (idempotent; unconditionally destroys all buffer fields so partial-init rollback leaks 0 bytes) |
 | `FftPlan` | Single owner | Preallocated `memory.Buffer[Complex]` twiddles and scratch buffers | Call `mut p.destroy()` once (idempotent; `transform_into` performs 0 heap allocations) |
-| `Window`, `FirFilter`, `IirFilter`, `Resampler` | Single owner | `memory.Buffer[f64]` weights/taps/coefficients and delay state | Call `mut x.destroy()` once (idempotent; `reset()` clears state while preserving capacity) |
+| `Window`, `FirFilter`, `FftFirFilter`, `IirFilter`, `Resampler` | Single owner | `memory.Buffer[f64]` weights/taps/coefficients, delay/overlap state, and (for `FftFirFilter`) owned `FftPlan` + `memory.Buffer[Complex]` spectrum scratch | Call `mut x.destroy()` once (idempotent; `reset()` clears state while preserving capacity) |
 | `Problem`, `Solution`, `Objective` | Single owner | `memory.Buffer[f64]` / `memory.Buffer[int]` problem/primal/bounds storage | Call `mut x.destroy()` once (idempotent) |
 | `Tape` | Single owner | Fixed-capacity `memory.Buffer[TapeNode]` and `memory.Buffer[f64]` adjoints (optional `base.resources.Budget`) | Call `mut t.destroy()` once (idempotent; `reset()` increments `generation` and invalidates prior `Var` handles) |
 
@@ -48,7 +48,7 @@ therefore declares explicit ownership, handle invalidation, and teardown rules.
 | Operation group | Overlap contract | Error atomicity |
 | --- | --- | --- |
 | `gemv_into`, `gemm_into`, `trsv_into`, `solve_into`, `LuFactor`/`QrFactor`/`CholeskyFactor` `solve_into` | `dst` must be strictly disjoint from all input views (`err_overlap_denied`) | Inputs validated & staged before committing to `dst`; `dst` unchanged on any error |
-| `FftPlan.transform_into`, `Window.apply_into`, `FirFilter.process_into`, `IirFilter.process_into` | Explicit `memory.AliasPolicy`: `.forbid_overlap` rejects any byte-span overlap (`err_overlap_denied`); `.allow_overlap` stages safely (handles exact in-place and arbitrary shifted overlap without corrupting unread samples) | Inputs and lengths validated before mutating `dst` or filter delay state |
+| `FftPlan.transform_into`, `Window.apply_into`, `FirFilter.process_into`, `FftFirFilter.process_into`, `IirFilter.process_into` | Explicit `memory.AliasPolicy`: `.forbid_overlap` rejects any byte-span overlap (`err_overlap_denied`); `.allow_overlap` stages safely (handles exact in-place and arbitrary shifted overlap without corrupting unread samples) | Inputs and lengths validated before mutating `dst` or filter delay/overlap state |
 | `Resampler.push_into` | `dst` must be strictly disjoint from `input` (`err_overlap_denied`); `dst.len >= max_output_len(input.len)` (`err_length_mismatch`) | Validates overlap, finiteness, and output length before mutating history/phase or `dst` |
 | `Tape.matvec_into` | Arbitrary overlap between `x` and `dst` allowed (output handles staged before writing `dst`) | Checks `cap - len >= required` before recording any node |
 | `Objective.evaluate_into`, `gradient_forward_into` | Arbitrary overlap between `x` and `dst` allowed (staged gradient buffer) | `dst` untouched if callback fails or yields non-finite values |

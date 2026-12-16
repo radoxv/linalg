@@ -29,7 +29,7 @@
      under both default GC and `-gc none`.
 4. **DRIFT contracts & mutant sensitivity:**
    - `make drift-check`, `make drift-gate`, and `make bridge-provenance` run
-     all 5 contracts (56 cases) and contract mutants under `-W -gc none`.
+     all 5 contracts (58 cases) and contract mutants under `-W -gc none`.
 
 | Gate | Command | Scope & Claim Limit |
 | --- | --- | --- |

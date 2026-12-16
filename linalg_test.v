@@ -2,14 +2,16 @@ module linalg
 
 import base.errors
 import base.resources
+import kernels
 import math
+import tensor
 
 fn approx_eq(a f64, b f64, tol f64) bool {
 	return math.abs(a - b) <= tol
 }
 
 fn test_linalg_policies_and_constructors() {
-	assert version == '0.1.1'
+	assert version == '0.2.0'
 	strict := strict_factor_config()
 	strict.validate() or {
 		errors.destroy_error(err)
@@ -532,4 +534,462 @@ fn test_numerical_edge_regressions() ! {
 		block_size: 1
 	})!
 	assert approx_eq(tcu.at_2d(0, 0)!, 1e-200, 1e-212)
+}
+
+fn test_gemm_packed_edge_cases_layouts_and_atomicity() ! {
+	// 1. alpha == 0.0 with k > 0 still validates A and B finiteness under .reject and leaves dst atomic.
+	a_nan := [1.0, math.nan(), 3.0, 4.0]
+	b_ok := [1.0, 2.0, 3.0, 4.0]
+	b_nan := [1.0, 2.0, math.inf(1), 4.0]
+	c_guard := [9.0, -8.0, 7.0, -6.0]
+	defer {
+		unsafe {
+			a_nan.free()
+			b_ok.free()
+			b_nan.free()
+			c_guard.free()
+		}
+	}
+	mut ta_nan := new_matrix(2, 2, a_nan, .row_major)!
+	defer {
+		ta_nan.destroy()
+	}
+	mut tb_ok := new_matrix(2, 2, b_ok, .row_major)!
+	defer {
+		tb_ok.destroy()
+	}
+	mut tb_nan := new_matrix(2, 2, b_nan, .row_major)!
+	defer {
+		tb_nan.destroy()
+	}
+	mut tc := new_matrix(2, 2, c_guard, .row_major)!
+	defer {
+		tc.destroy()
+	}
+	mut tc_mv := tc.as_mut_view()!
+	cfg_a0 := GemmConfig{
+		trans_a:    .no_trans
+		trans_b:    .no_trans
+		alpha:      0.0
+		beta:       2.0
+		fp_mode:    .strict
+		nan_policy: .reject
+		block_size: 4
+	}
+	if _ := gemm_into(ta_nan.as_view()!, tb_ok.as_view()!, mut tc_mv, cfg_a0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert tc.at_2d(0, 0)! == 9.0 && tc.at_2d(1, 1)! == -6.0
+	if _ := gemm_into(tb_ok.as_view()!, tb_nan.as_view()!, mut tc_mv, cfg_a0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert tc.at_2d(0, 0)! == 9.0 && tc.at_2d(1, 1)! == -6.0
+
+	// Valid alpha == 0.0 with beta == 2.0 scales dst cleanly.
+	gemm_into(tb_ok.as_view()!, tb_ok.as_view()!, mut tc_mv, cfg_a0)!
+	assert tc.at_2d(0, 0)! == 18.0 && tc.at_2d(0, 1)! == -16.0
+	assert tc.at_2d(1, 0)! == 14.0 && tc.at_2d(1, 1)! == -12.0
+
+	// 2. beta == -0.0 and beta == +0.0 must never read NaN/Inf from dst.
+	c_nans := [math.nan(), math.inf(1), math.inf(-1), math.nan()]
+	defer {
+		unsafe { c_nans.free() }
+	}
+	mut tc_n := new_matrix(2, 2, c_nans, .col_major)!
+	defer {
+		tc_n.destroy()
+	}
+	mut tc_n_mv := tc_n.as_mut_view()!
+	cfg_neg0 := GemmConfig{
+		trans_a:    .no_trans
+		trans_b:    .no_trans
+		alpha:      1.0
+		beta:       -0.0
+		fp_mode:    .strict
+		nan_policy: .reject
+		block_size: 4
+	}
+	gemm_into(tb_ok.as_view()!, tb_ok.as_view()!, mut tc_n_mv, cfg_neg0)!
+	assert tc_n.at_2d(0, 0)! == 7.0 && tc_n.at_2d(0, 1)! == 10.0
+	assert tc_n.at_2d(1, 0)! == 15.0 && tc_n.at_2d(1, 1)! == 22.0
+
+	// 3. NanPolicy.propagate with Inf on non-multiple 5x5 shape must not trigger 0*Inf=NaN from panel padding.
+	mut a5_d := []f64{len: 25, init: 1.0}
+	mut b5_d := []f64{len: 25, init: 1.0}
+	defer {
+		unsafe {
+			a5_d.free()
+			b5_d.free()
+		}
+	}
+	a5_d[24] = math.inf(1)
+	mut ta5 := new_matrix(5, 5, a5_d, .row_major)!
+	defer {
+		ta5.destroy()
+	}
+	mut tb5 := new_matrix(5, 5, b5_d, .row_major)!
+	defer {
+		tb5.destroy()
+	}
+	mut tc5 := new_matrix_zeros(5, 5, .row_major)!
+	defer {
+		tc5.destroy()
+	}
+	mut tc5_mv := tc5.as_mut_view()!
+	fp_modes := [kernels.FpMode.strict, .approx]
+	defer {
+		unsafe { fp_modes.free() }
+	}
+	for fp in fp_modes {
+		gemm_into(ta5.as_view()!, tb5.as_view()!, mut tc5_mv, GemmConfig{
+			trans_a:    .no_trans
+			trans_b:    .no_trans
+			alpha:      1.0
+			beta:       0.0
+			fp_mode:    fp
+			nan_policy: .propagate
+			block_size: 4
+		})!
+		for i := 0; i < 4; i++ {
+			for j := 0; j < 5; j++ {
+				assert tc5.at_2d(i64(i), i64(j))! == 5.0
+			}
+		}
+		for j := 0; j < 5; j++ {
+			assert math.is_inf(tc5.at_2d(4, i64(j))!, 1)
+		}
+	}
+
+	// 4. Non-contiguous strided views (step=2) with .trans and beta != 0 on non-C-contiguous dst.
+	mut big_a := []f64{len: 100}
+	defer {
+		unsafe { big_a.free() }
+	}
+	mut big_b := []f64{len: 100}
+	defer {
+		unsafe { big_b.free() }
+	}
+	for idx := 0; idx < 100; idx++ {
+		big_a[idx] = f64(idx % 11) - 5.0
+		big_b[idx] = f64((idx * 3) % 13) - 6.0
+	}
+	mut tba := new_matrix(10, 10, big_a, .row_major)!
+	defer {
+		tba.destroy()
+	}
+	mut tbb := new_matrix(10, 10, big_b, .row_major)!
+	defer {
+		tbb.destroy()
+	}
+	mut tbc := new_matrix(10, 10, big_a, .row_major)!
+	defer {
+		tbc.destroy()
+	}
+	sa := tba.as_view()!.slice_axis(0, 0, 10, 2)!.slice_axis(1, 0, 10, 2)!
+	sb := tbb.as_view()!.slice_axis(0, 0, 10, 2)!.slice_axis(1, 0, 10, 2)!
+	mut sc0 := tbc.as_mut_view()!
+	mut sc1 := sc0.slice_axis_mut(0, 0, 10, 2)!
+	mut sc := sc1.slice_axis_mut(1, 0, 10, 2)!
+	mut dense_a := sa.clone(.row_major)!
+	defer {
+		dense_a.destroy()
+	}
+	mut dense_b := sb.clone(.row_major)!
+	defer {
+		dense_b.destroy()
+	}
+	mut dense_c := sc.as_view()!.clone(.row_major)!
+	defer {
+		dense_c.destroy()
+	}
+	mut dense_c_mv := dense_c.as_mut_view()!
+	cfg_str := GemmConfig{
+		trans_a:    .trans
+		trans_b:    .no_trans
+		alpha:      1.5
+		beta:       -0.25
+		fp_mode:    .strict
+		nan_policy: .reject
+		block_size: 4
+	}
+	gemm_into(sa, sb, mut sc, cfg_str)!
+	gemm_into(dense_a.as_view()!, dense_b.as_view()!, mut dense_c_mv, cfg_str)!
+	for i := i64(0); i < 5; i++ {
+		for j := i64(0); j < 5; j++ {
+			assert math.f64_bits(sc.at_2d(i, j)!) == math.f64_bits(dense_c.at_2d(i, j)!)
+		}
+	}
+
+	// 4b. Zero-dim GEMM (0x5x4, 4x0x5, 4x5x0) and broadcast view GEMM.
+	mut z_05 := new_matrix_zeros(0, 5, .row_major)!
+	defer {
+		z_05.destroy()
+	}
+	mut z_54 := new_matrix_zeros(5, 4, .row_major)!
+	defer {
+		z_54.destroy()
+	}
+	mut z_04 := new_matrix_zeros(0, 4, .row_major)!
+	defer {
+		z_04.destroy()
+	}
+	mut z_04_mv := z_04.as_mut_view()!
+	gemm_into(z_05.as_view()!, z_54.as_view()!, mut z_04_mv, strict_gemm_config(4)!)!
+	mut z_40 := new_matrix_zeros(4, 0, .row_major)!
+	defer {
+		z_40.destroy()
+	}
+	mut z_45 := new_matrix_zeros(4, 5, .row_major)!
+	defer {
+		z_45.destroy()
+	}
+	mut z_45_mv := z_45.as_mut_view()!
+	gemm_into(z_40.as_view()!, z_05.as_view()!, mut z_45_mv, strict_gemm_config(4)!)!
+	assert z_45.at_2d(0, 0)! == 0.0
+	bcast_src := [2.0]
+	defer {
+		unsafe { bcast_src.free() }
+	}
+	mut t_one := new_matrix(1, 1, bcast_src, .row_major)!
+	defer {
+		t_one.destroy()
+	}
+	bv_a := t_one.as_view()!.broadcast_to(tensor.shape_2d(3, 5)!)!
+	bv_b := t_one.as_view()!.broadcast_to(tensor.shape_2d(5, 2)!)!
+	mut bc_out := new_matrix_zeros(3, 2, .row_major)!
+	defer {
+		bc_out.destroy()
+	}
+	mut bc_mv := bc_out.as_mut_view()!
+	gemm_into(bv_a, bv_b, mut bc_mv, strict_gemm_config(4)!)!
+	for i := i64(0); i < 3; i++ {
+		for j := i64(0); j < 2; j++ {
+			assert bc_out.at_2d(i, j)! == 20.0
+		}
+	}
+
+	// 4c. Frobenius matrix_norm is storage-order invariant (row_major vs col_major near max_f64).
+	max_v := math.max_f64
+	small_v := max_v * 1e-8
+	frob_vals := [0.0, 0.0, 0.0, 0.0, max_v, small_v, small_v, small_v, small_v, 0.0]
+	defer {
+		unsafe { frob_vals.free() }
+	}
+	mut tf_r := new_matrix(2, 5, frob_vals, .row_major)!
+	defer {
+		tf_r.destroy()
+	}
+	mut tf_c := new_matrix(2, 5, frob_vals, .col_major)!
+	defer {
+		tf_c.destroy()
+	}
+	nr := matrix_norm(tf_r.as_view()!, .frobenius, .reject)!
+	nc := matrix_norm(tf_c.as_view()!, .frobenius, .reject)!
+	assert math.f64_bits(nr) == math.f64_bits(nc)
+
+	// 5. Output overflow under .reject leaves dst untouched (error atomicity).
+	huge_v := [1e200, 1e200, 1e200, 1e200]
+	defer {
+		unsafe { huge_v.free() }
+	}
+	mut th := new_matrix(2, 2, huge_v, .row_major)!
+	defer {
+		th.destroy()
+	}
+	mut tc_ov := new_matrix(2, 2, c_guard, .row_major)!
+	defer {
+		tc_ov.destroy()
+	}
+	mut tc_ov_mv := tc_ov.as_mut_view()!
+	if _ := gemm_into(th.as_view()!, th.as_view()!, mut tc_ov_mv, strict_gemm_config(4)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert tc_ov.at_2d(0, 0)! == 9.0 && tc_ov.at_2d(1, 1)! == -6.0
+}
+
+fn test_cholesky_blocked_boundaries_symmetry_and_non_spd() ! {
+	// Test blocked Cholesky (n = 40 > chol_block_size = 32):
+	// 1. Symmetry averaging within symmetry_tol matches symmetrized 0.5*(A+A^T) and rejects above tol.
+	n := 40
+	mut a_data := []f64{len: n * n, init: 0.0}
+	defer {
+		unsafe { a_data.free() }
+	}
+	mut a_sym := []f64{len: n * n, init: 0.0}
+	defer {
+		unsafe { a_sym.free() }
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			v := if i == j {
+				f64(n) + 4.0
+			} else {
+				0.1 / f64(1 + if i > j { i - j } else { j - i })
+			}
+			a_data[i * n + j] = v
+			a_sym[i * n + j] = v
+		}
+	}
+	// Asymmetric perturbation whose average is shifted by +0.5e-8 (not cancelling!) within 1e-6 tol.
+	a_data[35 * n + 3] += 2e-8
+	a_data[3 * n + 35] -= 1e-8
+	a_sym[35 * n + 3] = 0.5 * (a_data[35 * n + 3] + a_data[3 * n + 35])
+	a_sym[3 * n + 35] = a_sym[35 * n + 3]
+	mut ta := new_matrix(i64(n), i64(n), a_data, .row_major)!
+	defer {
+		ta.destroy()
+	}
+	mut ta_sym := new_matrix(i64(n), i64(n), a_sym, .row_major)!
+	defer {
+		ta_sym.destroy()
+	}
+	cfg_sym := new_factor_config(.strict, .reject, 1e-12, 1e-6)!
+	mut cf := cholesky(ta.as_view()!, cfg_sym)!
+	defer {
+		cf.destroy()
+	}
+	mut cf_sym := cholesky(ta_sym.as_view()!, cfg_sym)!
+	defer {
+		cf_sym.destroy()
+	}
+	assert cf.is_valid() && cf.dim() == n
+	mut tl1 := new_matrix_zeros(i64(n), i64(n), .row_major)!
+	defer {
+		tl1.destroy()
+	}
+	mut tl2 := new_matrix_zeros(i64(n), i64(n), .row_major)!
+	defer {
+		tl2.destroy()
+	}
+	mut tl1_mv := tl1.as_mut_view()!
+	mut tl2_mv := tl2.as_mut_view()!
+	cf.copy_l_into(mut tl1_mv)!
+	cf_sym.copy_l_into(mut tl2_mv)!
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			assert math.f64_bits(tl1.at_2d(i64(i), i64(j))!) == math.f64_bits(tl2.at_2d(i64(i),
+				i64(j))!)
+		}
+	}
+
+	// Tighter symmetry_tol must reject the same matrix.
+	cfg_tight := new_factor_config(.strict, .reject, 1e-12, 1e-12)!
+	if _ := cholesky(ta.as_view()!, cfg_tight) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	// 2. Indefinite matrix whose leading 32x32 block is SPD but fails on pivot 35 (panel 2).
+	a_data[35 * n + 3] = a_data[3 * n + 35]
+	a_data[35 * n + 35] = -1.0
+	mut ta_indef := new_matrix(i64(n), i64(n), a_data, .row_major)!
+	defer {
+		ta_indef.destroy()
+	}
+	if _ := cholesky(ta_indef.as_view()!, strict_factor_config()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	// 2b. Borderline indefinite I_34 regression spanning panel boundary (exact Schur ~ -1.11e-18):
+	//     exact sequential strict-FMA pivot recheck must reject under pivot_tol == 0.0.
+	n34 := 34
+	mut b34 := []f64{len: n34 * n34, init: 0.0}
+	defer {
+		unsafe { b34.free() }
+	}
+	for i := 0; i < n34; i++ {
+		b34[i * n34 + i] = 1.0
+	}
+	b34[33 * n34 + 0] = 1.1
+	b34[0 * n34 + 33] = 1.1
+	b34[33 * n34 + 32] = 0.1
+	b34[32 * n34 + 33] = 0.1
+	b34[33 * n34 + 33] = 1.2200000000000002
+	mut tb34 := new_matrix(i64(n34), i64(n34), b34, .row_major)!
+	defer {
+		tb34.destroy()
+	}
+	cfg_zero_piv := new_factor_config(.strict, .reject, 0.0, 1e-12)!
+	if _ := cholesky(tb34.as_view()!, cfg_zero_piv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	// 3. Exact piv_thresh equality boundary on panel 2 (diagonal matrix of size 40):
+	//    ||A||_inf = 1.0, pivot_tol = 1e-6 -> piv_thresh = 1e-6.
+	mut d_data := []f64{len: n * n, init: 0.0}
+	defer {
+		unsafe { d_data.free() }
+	}
+	for i := 0; i < n; i++ {
+		d_data[i * n + i] = 1.0
+	}
+	cfg_piv := new_factor_config(.strict, .reject, 1e-6, 1e-12)!
+	// Pivot strictly above piv_thresh succeeds.
+	d_data[(n - 1) * n + (n - 1)] = 1.0001e-6
+	mut td_ok := new_matrix(i64(n), i64(n), d_data, .row_major)!
+	defer {
+		td_ok.destroy()
+	}
+	mut cf_ok := cholesky(td_ok.as_view()!, cfg_piv)!
+	cf_ok.destroy()
+	// Pivot strictly EQUAL to piv_thresh fails closed (d <= piv_thresh).
+	d_data[(n - 1) * n + (n - 1)] = 1e-6
+	mut td_eq := new_matrix(i64(n), i64(n), d_data, .row_major)!
+	defer {
+		td_eq.destroy()
+	}
+	if _ := cholesky(td_eq.as_view()!, cfg_piv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	// 4. Non-finite entry in trailing block fails closed under both .reject and .propagate.
+	d_data[38 * n + 38] = math.nan()
+	mut td_nan := new_matrix(i64(n), i64(n), d_data, .row_major)!
+	defer {
+		td_nan.destroy()
+	}
+	if _ := cholesky(td_nan.as_view()!, cfg_piv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	cfg_prop := new_factor_config(.strict, .propagate, 1e-6, 1e-12)!
+	if _ := cholesky(td_nan.as_view()!, cfg_prop) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+	d_data[38 * n + 38] = math.inf(1)
+	mut td_inf := new_matrix(i64(n), i64(n), d_data, .row_major)!
+	defer {
+		td_inf.destroy()
+	}
+	if _ := cholesky(td_inf.as_view()!, cfg_prop) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
 }

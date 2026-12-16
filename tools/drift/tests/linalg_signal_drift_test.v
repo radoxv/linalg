@@ -785,6 +785,292 @@ fn run_linalg_signal_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				c_res.free()
 			}
 		}
+		'fft_fir_stream_flush' {
+			fft_sz := int(ctx.when_int(case_id, 'int_arg')!)
+			taps := decode_f64_list_sig(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { taps.free() }
+			}
+			inp := decode_f64_list_sig(ctx.when_any(case_id, 'samples_b')!)!
+			defer {
+				unsafe { inp.free() }
+			}
+			tol := ctx.when_any(case_id, 'float_tol')!.f64()
+			mut dir := signal.new_fir_filter(signal.FirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				nan_policy:     .reject
+			})!
+			defer {
+				dir.destroy()
+			}
+			mut ols := signal.new_fft_fir_filter(signal.FftFirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				fft_size:       fft_sz
+				nan_policy:     .reject
+			})!
+			defer {
+				ols.destroy()
+			}
+			int_out = i64(ols.block_size())
+			int_sec = i64(ols.order())
+			mut y_dir := []f64{len: inp.len}
+			defer {
+				unsafe { y_dir.free() }
+			}
+			mut y_ols := []f64{len: inp.len}
+			defer {
+				unsafe { y_ols.free() }
+			}
+			mut y_reset := []f64{len: inp.len}
+			defer {
+				unsafe { y_reset.free() }
+			}
+			ov := taps.len - 1
+			mut zeros := []f64{len: ov, init: 0.0}
+			defer {
+				unsafe { zeros.free() }
+			}
+			mut tail_dir := []f64{len: ov}
+			defer {
+				unsafe { tail_dir.free() }
+			}
+			mut tail_ols := []f64{len: ov}
+			defer {
+				unsafe { tail_ols.free() }
+			}
+			mut tail_ols2 := []f64{len: ov}
+			defer {
+				unsafe { tail_ols2.free() }
+			}
+			dst_before = 'zero'
+			state_before = 'zero'
+			dir.process_into(inp, mut y_dir, .forbid_overlap)!
+			// Stream arbitrary chunk sizes: 1-sample, 2-sample (< M), remainder.
+			ols.process_into(inp[0..1], mut y_ols[0..1], .forbid_overlap)!
+			ols.process_into(inp[1..3], mut y_ols[1..3], .forbid_overlap)!
+			ols.process_into(inp[3..inp.len], mut y_ols[3..inp.len], .forbid_overlap)!
+			// Verify reset() on deliberately primed (non-zero) history before flushing.
+			ols.reset()
+			ols.process_into(inp, mut y_reset, .forbid_overlap)!
+			dir.process_into(zeros, mut tail_dir, .forbid_overlap)!
+			ols.flush_into(mut tail_ols)!
+			ols.flush_into(mut tail_ols2)!
+			mut all_ok := ols.fft_size() == fft_sz && ols.tap_count() == taps.len
+			for i := 0; i < inp.len; i++ {
+				if !(math.is_finite(y_ols[i]) && math.abs(y_ols[i] - y_dir[i]) <= tol)
+					|| !(math.is_finite(y_reset[i]) && math.abs(y_reset[i] - y_dir[i]) <= tol) {
+					all_ok = false
+				}
+			}
+			for i := 0; i < ov; i++ {
+				if !(math.is_finite(tail_ols[i]) && math.abs(tail_ols[i] - tail_dir[i]) <= tol)
+					|| !(math.is_finite(tail_ols2[i]) && math.abs(tail_ols2[i]) <= tol) {
+					all_ok = false
+				}
+			}
+			bool_out = all_ok
+			dst_after = fmt_f64_sig(y_ols)
+			state_after = fmt_f64_sig(tail_ols)
+			observed_writes = ['dst', 'filter_state']
+		}
+		'fft_fir_nan_and_config' {
+			fft_sz := int(ctx.when_int(case_id, 'int_arg')!)
+			taps := decode_f64_list_sig(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { taps.free() }
+			}
+			init_dst := decode_f64_list_sig(ctx.when_any(case_id, 'samples_b')!)!
+			defer {
+				unsafe { init_dst.free() }
+			}
+			mut c_cfg := ''
+			defer {
+				unsafe {
+					if c_cfg != '' {
+						c_cfg.free()
+					}
+				}
+			}
+			if _ := (signal.FftFirConfig{}).validate() {
+			} else {
+				c_cfg = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut c_np2 := ''
+			defer {
+				unsafe {
+					if c_np2 != '' {
+						c_np2.free()
+					}
+				}
+			}
+			if _ := (signal.FftFirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				fft_size:       6
+				nan_policy:     .reject
+			}).validate()
+			{
+			} else {
+				c_np2 = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut c_short := ''
+			defer {
+				unsafe {
+					if c_short != '' {
+						c_short.free()
+					}
+				}
+			}
+			if _ := (signal.FftFirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				fft_size:       2
+				nan_policy:     .reject
+			}).validate()
+			{
+			} else {
+				c_short = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut zf := signal.FftFirFilter{}
+			mut d1 := [1.0]
+			defer {
+				unsafe { d1.free() }
+			}
+			mut c_zero := ''
+			defer {
+				unsafe {
+					if c_zero != '' {
+						c_zero.free()
+					}
+				}
+			}
+			if _ := zf.process_into(d1, mut d1, .allow_overlap) {
+			} else {
+				c_zero = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut f := signal.new_fft_fir_filter(signal.FftFirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				fft_size:       fft_sz
+				nan_policy:     .reject
+			})!
+			defer {
+				f.destroy()
+			}
+			mut twin := signal.new_fft_fir_filter(signal.FftFirConfig{
+				sample_rate_hz: 1000.0
+				taps:           taps
+				fft_size:       fft_sz
+				nan_policy:     .reject
+			})!
+			defer {
+				twin.destroy()
+			}
+			prime := [1.0, -0.5]
+			defer {
+				unsafe { prime.free() }
+			}
+			mut po1 := [0.0, 0.0]
+			defer {
+				unsafe { po1.free() }
+			}
+			mut po2 := [0.0, 0.0]
+			defer {
+				unsafe { po2.free() }
+			}
+			f.process_into(prime, mut po1, .forbid_overlap)!
+			twin.process_into(prime, mut po2, .forbid_overlap)!
+			mut ov_buf := [1.0, 2.0]
+			defer {
+				unsafe { ov_buf.free() }
+			}
+			ov_b0 := math.f64_bits(ov_buf[0])
+			ov_b1 := math.f64_bits(ov_buf[1])
+			mut c_ov := ''
+			defer {
+				unsafe {
+					if c_ov != '' {
+						c_ov.free()
+					}
+				}
+			}
+			if _ := f.process_into(ov_buf, mut ov_buf, .forbid_overlap) {
+			} else {
+				c_ov = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut atomic_ok := math.f64_bits(ov_buf[0]) == ov_b0 && math.f64_bits(ov_buf[1]) == ov_b1
+			mut bad_flush := [7.0]
+			defer {
+				unsafe { bad_flush.free() }
+			}
+			fl_b0 := math.f64_bits(bad_flush[0])
+			mut c_fl := ''
+			defer {
+				unsafe {
+					if c_fl != '' {
+						c_fl.free()
+					}
+				}
+			}
+			if _ := f.flush_into(mut bad_flush) {
+			} else {
+				c_fl = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			atomic_ok = atomic_ok && math.f64_bits(bad_flush[0]) == fl_b0
+			mut dst := init_dst.clone()
+			defer {
+				unsafe { dst.free() }
+			}
+			dst_before = fmt_f64_sig(dst)
+			bad_in := [7.0, math.nan()]
+			defer {
+				unsafe { bad_in.free() }
+			}
+			if _ := f.process_into(bad_in, mut dst, .forbid_overlap) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			dst_after = fmt_f64_sig(dst)
+			for i := 0; i < dst.len; i++ {
+				if math.f64_bits(dst[i]) != math.f64_bits(init_dst[i]) {
+					atomic_ok = false
+				}
+			}
+			probe_in := [0.25, -0.5]
+			defer {
+				unsafe { probe_in.free() }
+			}
+			mut f_cont := [0.0, 0.0]
+			defer {
+				unsafe { f_cont.free() }
+			}
+			mut t_cont := [0.0, 0.0]
+			defer {
+				unsafe { t_cont.free() }
+			}
+			f.process_into(probe_in, mut f_cont, .forbid_overlap)!
+			twin.process_into(probe_in, mut t_cont, .forbid_overlap)!
+			state_before = fmt_f64_sig(t_cont)
+			state_after = fmt_f64_sig(f_cont)
+			for i := 0; i < f_cont.len; i++ {
+				if math.f64_bits(f_cont[i]) != math.f64_bits(t_cont[i]) {
+					atomic_ok = false
+				}
+			}
+			bool_out = atomic_ok && dst_before == dst_after && state_before == state_after
+			text_out = 'cfg=${c_cfg}|nonpow2=${c_np2}|short_fft=${c_short}|zero=${c_zero}|overlap=${c_ov}|flush_len=${c_fl}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -853,6 +1139,8 @@ fn test_linalg_signal_contract() ! {
 		'resampler-rational-ratio-dc-antialias-and-stream',
 		'resampler-short-dst-rejected-atomic',
 		'signal-unset-and-zero-value-fail-closed',
+		'fft-fir-overlap-save-stream-flush-and-reset',
+		'fft-fir-nan-and-config-fail-closed-atomic',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'linalg-signal'

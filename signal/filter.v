@@ -191,6 +191,633 @@ pub fn (mut f FirFilter) destroy() {
 	f = FirFilter{}
 }
 
+// recommended_fft_fir_size returns a power-of-two FFT size suited for overlap-save
+// convolution of a filter with tap_count taps (targeting >= 4 * tap_count, minimum 64,
+// capped at max_fft_len). Fails closed on non-positive or > max_fft_len tap_count.
+pub fn recommended_fft_fir_size(tap_count int) !int {
+	if tap_count <= 0 {
+		return errors.new_literal(err_invalid_length, .invalid_input, 'tap_count must be positive')
+	}
+	if tap_count > max_fft_len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'tap_count exceeds max_fft_len')
+	}
+	target := u64(tap_count) * u64(4)
+	mut sz := u64(64)
+	for sz < target && sz < u64(max_fft_len) {
+		sz <<= 1
+	}
+	if sz > u64(max_fft_len) {
+		sz = u64(max_fft_len)
+	}
+	if sz < u64(tap_count) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'FFT FIR size exceeds max_fft_len')
+	}
+	return int(sz)
+}
+
+// FftFirConfig configures an opt-in streaming overlap-save FFT FIR filter with explicit
+// sampling rate, tap coefficients, power-of-two FFT size, and NaN policy.
+// Zero value FftFirConfig{} fails closed.
+pub struct FftFirConfig {
+pub:
+	sample_rate_hz f64
+	taps           []f64
+	fft_size       int
+	nan_policy     kernels.NanPolicy
+}
+
+// validate verifies positive finite sample_rate_hz, non-empty finite taps,
+// explicit nan_policy, and a power-of-two fft_size in [taps.len, max_fft_len].
+pub fn (c FftFirConfig) validate() ! {
+	if c.nan_policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy in FftFirConfig')
+	}
+	if !math.is_finite(c.sample_rate_hz) || c.sample_rate_hz <= 0.0 {
+		return errors.new_literal(err_invalid_rate, .invalid_input, 'sample_rate_hz must be finite and positive')
+	}
+	if c.taps.len == 0 {
+		return errors.new_literal(err_invalid_length, .invalid_input, 'FFT FIR taps cannot be empty')
+	}
+	if c.taps.len > max_fft_len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'FFT FIR taps length exceeds max_fft_len')
+	}
+	for t in c.taps {
+		if !math.is_finite(t) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'FFT FIR taps must be finite')
+		}
+	}
+	if c.fft_size <= 0 {
+		return errors.new_literal(err_invalid_length, .invalid_input, 'FFT FIR fft_size must be positive')
+	}
+	if c.fft_size > max_fft_len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'FFT FIR fft_size exceeds max_fft_len')
+	}
+	if (c.fft_size & (c.fft_size - 1)) != 0 {
+		return errors.new_literal(err_invalid_length, .invalid_input, 'FFT FIR fft_size must be a power of two')
+	}
+	if c.fft_size < c.taps.len {
+		return errors.new_literal(err_invalid_length, .invalid_input, 'FFT FIR fft_size must be at least taps.len')
+	}
+}
+
+const fft_fir_scale_hi = 1e100
+const fft_fir_scale_lo = 1e-100
+
+// FftFirFilter is an opt-in causal streaming FIR filter using overlap-save FFT
+// convolution with half-length real-FFT packing. Produces causal output matching
+// FirFilter across arbitrary chunk sizes within block-norm-relative FFT tolerance
+// O(eps * ||h||_2 * ||x_block||_2 * log(fft_size)), with explicit tail flushing
+// via flush_into. Error atomicity preserves caller dst and observable overlap
+// history (disposable internal FFT scratch workspaces are not observable state).
+// Single owner; call destroy() idempotently under -gc none.
+pub struct FftFirFilter {
+mut:
+	rate_hz       f64
+	nan_pol       kernels.NanPolicy
+	n_taps        int
+	fft_n         int
+	blk_size      int
+	tap0          f64
+	tap_scale_exp int
+	taps_buf      memory.Buffer[f64]
+	fwd_plan      FftPlan
+	inv_plan      FftPlan
+	h_spec        memory.Buffer[Complex]
+	rtw           memory.Buffer[Complex]
+	y_spec        memory.Buffer[Complex]
+	time_buf      memory.Buffer[f64]
+	overlap       memory.Buffer[f64]
+	saved_overlap memory.Buffer[f64]
+	out_scratch   memory.Buffer[f64]
+	valid         bool
+}
+
+// new_fft_fir_filter validates cfg and precomputes the filter spectrum and overlap-save
+// scratch workspaces.
+pub fn new_fft_fir_filter(cfg FftFirConfig) !FftFirFilter {
+	cfg.validate()!
+	n_taps := cfg.taps.len
+	fft_n := cfg.fft_size
+	blk := fft_n - (n_taps - 1)
+	mut f := FftFirFilter{
+		rate_hz:  cfg.sample_rate_hz
+		nan_pol:  cfg.nan_policy
+		n_taps:   n_taps
+		fft_n:    fft_n
+		blk_size: blk
+		tap0:     cfg.taps[0]
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			f.destroy()
+		}
+	}
+	f.taps_buf = memory.buffer[f64](n_taps) or { return translate_memory_error(err) }
+	for i := 0; i < n_taps; i++ {
+		f.taps_buf.set(i, cfg.taps[i]) or { return translate_memory_error(err) }
+	}
+	f.out_scratch = memory.buffer[f64](blk) or { return translate_memory_error(err) }
+	if n_taps > 1 {
+		ov := n_taps - 1
+		f.overlap = memory.buffer[f64](ov) or { return translate_memory_error(err) }
+		f.overlap.fill(0.0) or { return translate_memory_error(err) }
+		f.saved_overlap = memory.buffer[f64](ov) or { return translate_memory_error(err) }
+		f.saved_overlap.fill(0.0) or { return translate_memory_error(err) }
+		mut max_tap := 0.0
+		for t in cfg.taps {
+			at := math.abs(t)
+			if at > max_tap {
+				max_tap = at
+			}
+		}
+		mut tap_down := 1.0
+		if max_tap > fft_fir_scale_hi || (max_tap > 0.0 && max_tap < fft_fir_scale_lo) {
+			_, exp_t := math.frexp(max_tap)
+			f.tap_scale_exp = exp_t
+			tap_down = math.ldexp(1.0, -exp_t)
+		}
+		// Because n_taps > 1 and fft_n >= n_taps is a power of two, fft_n >= 2 and
+		// half = fft_n / 2 is a power of two, so both FftPlans execute in-place radix-2 in scratch_a.
+		half := fft_n / 2
+		f.fwd_plan = new_fft_plan(FftConfig{
+			len:            half
+			sample_rate_hz: cfg.sample_rate_hz
+			direction:      .forward
+			normalization:  .unscaled
+			nan_policy:     cfg.nan_policy
+		})!
+		f.inv_plan = new_fft_plan(FftConfig{
+			len:            half
+			sample_rate_hz: cfg.sample_rate_hz
+			direction:      .inverse
+			normalization:  .backward
+			nan_policy:     cfg.nan_policy
+		})!
+		f.rtw = memory.buffer[Complex](half) or { return translate_memory_error(err) }
+		f.h_spec = memory.buffer[Complex](half + 1) or { return translate_memory_error(err) }
+		f.y_spec = memory.buffer[Complex](half + 1) or { return translate_memory_error(err) }
+		f.time_buf = memory.buffer[f64](fft_n) or { return translate_memory_error(err) }
+		mut rtw_mv := f.rtw.as_mut_view() or { return translate_memory_error(err) }
+		mut sa_mv := f.fwd_plan.scratch_a.as_mut_view() or { return translate_memory_error(err) }
+		mut h_mv := f.h_spec.as_mut_view() or { return translate_memory_error(err) }
+		unsafe {
+			mut rtw_p := &Complex(rtw_mv.raw_mut_ptr())
+			mut sa_p := &Complex(sa_mv.raw_mut_ptr())
+			for k := 0; k < half; k++ {
+				ang := -2.0 * math.pi * f64(k) / f64(fft_n)
+				rtw_p[k] = complex(math.cos(ang), math.sin(ang))
+			}
+			for m := 0; m < half; m++ {
+				re := if 2 * m < n_taps { cfg.taps[2 * m] * tap_down } else { 0.0 }
+				im := if 2 * m + 1 < n_taps { cfg.taps[2 * m + 1] * tap_down } else { 0.0 }
+				sa_p[m] = complex(re, im)
+			}
+		}
+		f.fwd_plan.execute_scratch_a(false)!
+		unsafe {
+			sa_p := &Complex(sa_mv.raw_mut_ptr())
+			rtw_p := &Complex(rtw_mv.raw_mut_ptr())
+			mut h_p := &Complex(h_mv.raw_mut_ptr())
+			z0 := sa_p[0]
+			h_p[0] = complex(z0.re + z0.im, 0.0)
+			h_p[half] = complex(z0.re - z0.im, 0.0)
+			for k := 1; k < half; k++ {
+				zk := sa_p[k]
+				znk := sa_p[half - k].conj()
+				ev_re := 0.5 * (zk.re + znk.re)
+				ev_im := 0.5 * (zk.im + znk.im)
+				od_re := 0.5 * (zk.im - znk.im)
+				od_im := -0.5 * (zk.re - znk.re)
+				w := rtw_p[k]
+				h_p[k] = complex(ev_re + w.re * od_re - w.im * od_im, ev_im + w.re * od_im +
+					w.im * od_re)
+			}
+			if cfg.nan_policy == .reject {
+				for k := 0; k <= half; k++ {
+					if !h_p[k].is_finite() {
+						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR filter spectrum')
+					}
+				}
+			}
+		}
+	}
+	f.valid = true
+	ok = true
+	return f
+}
+
+// is_valid reports whether f holds an initialized FftFirFilter.
+pub fn (f &FftFirFilter) is_valid() bool {
+	return f.valid
+}
+
+// order returns tap_count - 1 (0 if uninitialized).
+pub fn (f &FftFirFilter) order() int {
+	return if f.valid && f.n_taps > 0 { f.n_taps - 1 } else { 0 }
+}
+
+// tap_count returns the number of FIR taps (0 if uninitialized).
+pub fn (f &FftFirFilter) tap_count() int {
+	return if f.valid { f.n_taps } else { 0 }
+}
+
+// fft_size returns the configured power-of-two FFT size (0 if uninitialized).
+pub fn (f &FftFirFilter) fft_size() int {
+	return if f.valid { f.fft_n } else { 0 }
+}
+
+// block_size returns the maximum number of new samples processed per FFT block,
+// fft_size - (tap_count - 1) (0 if uninitialized).
+pub fn (f &FftFirFilter) block_size() int {
+	return if f.valid { f.blk_size } else { 0 }
+}
+
+// sample_rate_hz returns the configured sampling rate in Hz (0.0 if uninitialized).
+pub fn (f &FftFirFilter) sample_rate_hz() f64 {
+	return if f.valid { f.rate_hz } else { 0.0 }
+}
+
+// group_delay_samples returns (tap_count - 1) / 2.0 (nominal linear-phase group delay).
+pub fn (f &FftFirFilter) group_delay_samples() f64 {
+	return if f.valid && f.n_taps > 0 { f64(f.n_taps - 1) * 0.5 } else { 0.0 }
+}
+
+// fft_fir_direct_block evaluates exact causal direct convolution over tb[0 .. ov + chunk]
+// (used when a block contains non-finite samples under .propagate so future NaN/Inf samples
+// never bleed backwards into earlier causal outputs).
+fn (mut f FftFirFilter) fft_fir_direct_block(tb &f64, ov int, chunk int, out_ptr voidptr) ! {
+	taps_v := f.taps_buf.as_view() or { return translate_memory_error(err) }
+	unsafe {
+		taps := &f64(taps_v.raw_ptr())
+		mut out := &f64(out_ptr)
+		for i := 0; i < chunk; i++ {
+			base := ov + i
+			mut acc := 0.0
+			for k := 0; k < f.n_taps; k++ {
+				acc += taps[k] * tb[base - k]
+			}
+			out[i] = acc
+		}
+		if ov > 0 {
+			mut ov_mv := f.overlap.as_mut_view() or { return translate_memory_error(err) }
+			mut ov_p := &f64(ov_mv.raw_mut_ptr())
+			for i := 0; i < ov; i++ {
+				ov_p[i] = tb[chunk + i]
+			}
+		}
+	}
+}
+
+// fft_fir_process_block runs one overlap-save block of length chunk (1 <= chunk <= f.blk_size).
+// When in_ptr is nil, chunk zero samples are fed (used by flush_into).
+// Updates f.overlap strictly after validating every output sample under .reject.
+fn (mut f FftFirFilter) fft_fir_process_block(in_ptr &f64, chunk int, out_ptr voidptr) ! {
+	if f.n_taps == 1 {
+		unsafe {
+			mut out := &f64(out_ptr)
+			if in_ptr == nil {
+				for i := 0; i < chunk; i++ {
+					out[i] = 0.0
+				}
+				return
+			}
+			if f.nan_pol == .reject {
+				for i := 0; i < chunk; i++ {
+					if !math.is_finite(f.tap0 * in_ptr[i]) {
+						return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR output')
+					}
+				}
+			}
+			for i := 0; i < chunk; i++ {
+				out[i] = f.tap0 * in_ptr[i]
+			}
+		}
+		return
+	}
+	ov := f.n_taps - 1
+	half := f.fft_n / 2
+	mut tb_mv := f.time_buf.as_mut_view() or { return translate_memory_error(err) }
+	mut fwd_mv := f.fwd_plan.scratch_a.as_mut_view() or { return translate_memory_error(err) }
+	mut inv_mv := f.inv_plan.scratch_a.as_mut_view() or { return translate_memory_error(err) }
+	h_v := f.h_spec.as_view() or { return translate_memory_error(err) }
+	rtw_v := f.rtw.as_view() or { return translate_memory_error(err) }
+	mut ys_mv := f.y_spec.as_mut_view() or { return translate_memory_error(err) }
+	mut has_nonfinite := false
+	mut max_abs := 0.0
+	unsafe {
+		mut tb := &f64(tb_mv.raw_mut_ptr())
+		ov_v := f.overlap.as_view() or { return translate_memory_error(err) }
+		ov_p := &f64(ov_v.raw_ptr())
+		for i := 0; i < ov; i++ {
+			v := ov_p[i]
+			tb[i] = v
+			if !math.is_finite(v) {
+				has_nonfinite = true
+			} else {
+				av := math.abs(v)
+				if av > max_abs {
+					max_abs = av
+				}
+			}
+		}
+		if in_ptr == nil {
+			for i := 0; i < chunk; i++ {
+				tb[ov + i] = 0.0
+			}
+		} else {
+			for i := 0; i < chunk; i++ {
+				v := in_ptr[i]
+				tb[ov + i] = v
+				if !math.is_finite(v) {
+					has_nonfinite = true
+				} else {
+					av := math.abs(v)
+					if av > max_abs {
+						max_abs = av
+					}
+				}
+			}
+		}
+		if has_nonfinite {
+			f.fft_fir_direct_block(tb, ov, chunk, out_ptr)!
+			return
+		}
+		if max_abs == 0.0 {
+			mut out := &f64(out_ptr)
+			for i := 0; i < chunk; i++ {
+				out[i] = 0.0
+			}
+			mut ov_mv := f.overlap.as_mut_view() or { return translate_memory_error(err) }
+			mut ov_mut := &f64(ov_mv.raw_mut_ptr())
+			for i := 0; i < ov; i++ {
+				ov_mut[i] = tb[chunk + i]
+			}
+			return
+		}
+		for i := ov + chunk; i < f.fft_n; i++ {
+			tb[i] = 0.0
+		}
+	}
+	mut in_exp := 0
+	mut in_down := 1.0
+	if max_abs > fft_fir_scale_hi || max_abs < fft_fir_scale_lo {
+		_, e := math.frexp(max_abs)
+		in_exp = e
+		in_down = math.ldexp(1.0, -e)
+	}
+	total_exp := in_exp + f.tap_scale_exp
+	unsafe {
+		tb := &f64(tb_mv.raw_mut_ptr())
+		mut fwd_sa := &Complex(fwd_mv.raw_mut_ptr())
+		if in_exp == 0 {
+			for m := 0; m < half; m++ {
+				fwd_sa[m] = complex(tb[2 * m], tb[2 * m + 1])
+			}
+		} else {
+			for m := 0; m < half; m++ {
+				fwd_sa[m] = complex(tb[2 * m] * in_down, tb[2 * m + 1] * in_down)
+			}
+		}
+	}
+	f.fwd_plan.execute_scratch_a(false)!
+	unsafe {
+		fwd_sa := &Complex(fwd_mv.raw_mut_ptr())
+		mut inv_sa := &Complex(inv_mv.raw_mut_ptr())
+		h_p := &Complex(h_v.raw_ptr())
+		rtw_p := &Complex(rtw_v.raw_ptr())
+		mut ys := &Complex(ys_mv.raw_mut_ptr())
+		z0 := fwd_sa[0]
+		y0 := (z0.re + z0.im) * h_p[0].re
+		yh := (z0.re - z0.im) * h_p[half].re
+		ys[0] = complex(y0, 0.0)
+		ys[half] = complex(yh, 0.0)
+		for k := 1; k < half; k++ {
+			zk := fwd_sa[k]
+			znk := fwd_sa[half - k].conj()
+			ev_re := 0.5 * (zk.re + znk.re)
+			ev_im := 0.5 * (zk.im + znk.im)
+			od_re := 0.5 * (zk.im - znk.im)
+			od_im := -0.5 * (zk.re - znk.re)
+			w := rtw_p[k]
+			x_re := ev_re + w.re * od_re - w.im * od_im
+			x_im := ev_im + w.re * od_im + w.im * od_re
+			hk := h_p[k]
+			ys[k] = complex(x_re * hk.re - x_im * hk.im, x_re * hk.im + x_im * hk.re)
+		}
+		z0_inv := complex(0.5 * (y0 + yh), 0.5 * (y0 - yh))
+		if f.nan_pol == .reject && !z0_inv.is_finite() {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR spectrum product')
+		}
+		inv_sa[0] = z0_inv
+		for k := 1; k < half; k++ {
+			yk := ys[k]
+			ynk := ys[half - k].conj()
+			ev_re := 0.5 * (yk.re + ynk.re)
+			ev_im := 0.5 * (yk.im + ynk.im)
+			df_re := 0.5 * (yk.re - ynk.re)
+			df_im := 0.5 * (yk.im - ynk.im)
+			w := rtw_p[k]
+			t_re := w.re * df_re + w.im * df_im
+			t_im := w.re * df_im - w.im * df_re
+			zi := complex(ev_re - t_im, ev_im + t_re)
+			if f.nan_pol == .reject && !zi.is_finite() {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR spectrum product')
+			}
+			inv_sa[k] = zi
+		}
+	}
+	f.inv_plan.execute_scratch_a(false)!
+	unsafe {
+		inv_sa := &Complex(inv_mv.raw_mut_ptr())
+		mut out := &f64(out_ptr)
+		if f.nan_pol == .reject {
+			for i := 0; i < chunk; i++ {
+				idx := ov + i
+				m := idx >> 1
+				raw := if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
+				val := if total_exp == 0 { raw } else { math.ldexp(raw, total_exp) }
+				if !math.is_finite(val) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR output')
+				}
+			}
+		}
+		if total_exp == 0 {
+			for i := 0; i < chunk; i++ {
+				idx := ov + i
+				m := idx >> 1
+				out[i] = if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
+			}
+		} else {
+			for i := 0; i < chunk; i++ {
+				idx := ov + i
+				m := idx >> 1
+				raw := if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
+				out[i] = math.ldexp(raw, total_exp)
+			}
+		}
+		tb := &f64(tb_mv.raw_mut_ptr())
+		mut ov_mv := f.overlap.as_mut_view() or { return translate_memory_error(err) }
+		mut ov_p := &f64(ov_mv.raw_mut_ptr())
+		for i := 0; i < ov; i++ {
+			ov_p[i] = tb[chunk + i]
+		}
+	}
+}
+
+// process_into filters input into dst via causal overlap-save FFT convolution,
+// enforcing memory.AliasPolicy and error atomicity (dst and internal history are
+// unchanged on any rejection). Performs 0 heap allocations when input.len <= block_size().
+pub fn (mut f FftFirFilter) process_into(input []f64, mut dst []f64, alias memory.AliasPolicy) ! {
+	if !f.valid {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized FftFirFilter')
+	}
+	if alias == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset AliasPolicy')
+	}
+	if input.len != dst.len {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'FFT FIR input and dst length mismatch')
+	}
+	if alias == .forbid_overlap && slices_overlap_bytes(input, dst) {
+		return errors.new_literal(err_overlap_denied, .conflict, 'overlapping FFT FIR input and dst denied')
+	}
+	if f.nan_pol == .reject {
+		for v in input {
+			if !math.is_finite(v) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR input sample')
+			}
+		}
+	}
+	if input.len == 0 {
+		return
+	}
+	if input.len <= f.blk_size {
+		mut sc_mv := f.out_scratch.as_mut_view() or { return translate_memory_error(err) }
+		sc_ptr := unsafe { sc_mv.raw_mut_ptr() }
+		f.fft_fir_process_block(unsafe { &f64(input.data) }, input.len, sc_ptr)!
+		unsafe {
+			sc := &f64(sc_ptr)
+			for i := 0; i < input.len; i++ {
+				dst[i] = sc[i]
+			}
+		}
+		return
+	}
+	ov := f.n_taps - 1
+	if ov > 0 {
+		mut sv := f.saved_overlap.as_mut_view() or { return translate_memory_error(err) }
+		f.overlap.copy_into(mut sv, .forbid_overlap) or { return translate_memory_error(err) }
+	}
+	mut tmp := memory.buffer[f64](input.len) or { return translate_memory_error(err) }
+	defer {
+		tmp.destroy()
+	}
+	mut tmp_mv := tmp.as_mut_view() or { return translate_memory_error(err) }
+	tmp_ptr := unsafe { tmp_mv.raw_mut_ptr() }
+	mut pos := 0
+	for pos < input.len {
+		chunk := if input.len - pos < f.blk_size { input.len - pos } else { f.blk_size }
+		in_p := unsafe { &f64(input.data) + pos }
+		out_p := unsafe { voidptr(&f64(tmp_ptr) + pos) }
+		f.fft_fir_process_block(in_p, chunk, out_p) or {
+			if ov > 0 {
+				mut ov_mv := f.overlap.as_mut_view() or { return err }
+				f.saved_overlap.copy_into(mut ov_mv, .forbid_overlap) or {
+					errors.destroy_error(err)
+				}
+			}
+			return err
+		}
+		pos += chunk
+	}
+	unsafe {
+		tp := &f64(tmp_ptr)
+		for i := 0; i < input.len; i++ {
+			dst[i] = tp[i]
+		}
+	}
+}
+
+// flush_into feeds order() trailing zero samples into the filter to emit the
+// remaining linear-convolution tail of length order() = tap_count() - 1 into dst,
+// leaving internal history zeroed (subsequent flush_into calls emit all zeros).
+// Rejects dst.len != order() with err_length_mismatch without mutating state or dst.
+pub fn (mut f FftFirFilter) flush_into(mut dst []f64) ! {
+	if !f.valid {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized FftFirFilter')
+	}
+	ov := f.n_taps - 1
+	if dst.len != ov {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'FFT FIR flush dst length must equal order()')
+	}
+	if ov == 0 {
+		return
+	}
+	if ov <= f.blk_size {
+		mut sc_mv := f.out_scratch.as_mut_view() or { return translate_memory_error(err) }
+		sc_ptr := unsafe { sc_mv.raw_mut_ptr() }
+		f.fft_fir_process_block(unsafe { nil }, ov, sc_ptr)!
+		unsafe {
+			sc := &f64(sc_ptr)
+			for i := 0; i < ov; i++ {
+				dst[i] = sc[i]
+			}
+		}
+		return
+	}
+	mut sv := f.saved_overlap.as_mut_view() or { return translate_memory_error(err) }
+	f.overlap.copy_into(mut sv, .forbid_overlap) or { return translate_memory_error(err) }
+	mut tmp := memory.buffer[f64](ov) or { return translate_memory_error(err) }
+	defer {
+		tmp.destroy()
+	}
+	mut tmp_mv := tmp.as_mut_view() or { return translate_memory_error(err) }
+	tmp_ptr := unsafe { tmp_mv.raw_mut_ptr() }
+	mut pos := 0
+	for pos < ov {
+		chunk := if ov - pos < f.blk_size { ov - pos } else { f.blk_size }
+		out_p := unsafe { voidptr(&f64(tmp_ptr) + pos) }
+		f.fft_fir_process_block(unsafe { nil }, chunk, out_p) or {
+			mut ov_mv := f.overlap.as_mut_view() or { return err }
+			f.saved_overlap.copy_into(mut ov_mv, .forbid_overlap) or { errors.destroy_error(err) }
+			return err
+		}
+		pos += chunk
+	}
+	unsafe {
+		tp := &f64(tmp_ptr)
+		for i := 0; i < ov; i++ {
+			dst[i] = tp[i]
+		}
+	}
+}
+
+// reset zeroes internal overlap history while retaining precomputed filter spectrum and capacity.
+pub fn (mut f FftFirFilter) reset() {
+	if !f.valid {
+		return
+	}
+	if f.n_taps > 1 {
+		f.overlap.fill(0.0) or { errors.destroy_error(err) }
+	}
+}
+
+// destroy releases owned FFT FIR plans and scratch buffers idempotently
+// (safe on zero or partially initialized values).
+pub fn (mut f FftFirFilter) destroy() {
+	f.taps_buf.destroy()
+	f.fwd_plan.destroy()
+	f.inv_plan.destroy()
+	f.h_spec.destroy()
+	f.rtw.destroy()
+	f.y_spec.destroy()
+	f.time_buf.destroy()
+	f.overlap.destroy()
+	f.saved_overlap.destroy()
+	f.out_scratch.destroy()
+	f = FftFirFilter{}
+}
+
 // design_lowpass_fir_into writes a unity-DC-gain symmetric windowed-sinc lowpass FIR
 // filter into dst (length >= 1) for 0 < cutoff_hz < sample_rate_hz / 2.
 // Rejects non-normalizable zero-sum tapers (such as symmetric length-2 Hann) without mutating dst.
