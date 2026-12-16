@@ -4,6 +4,8 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.1
+
 - `linalg` (`blas.v`): Replace scalar `gemm_into` inner loop with L1/L2 cache-tiled
   packed `A`/`B` panels (`MC=64, KC=256, NC=256`; `GemmConfig.block_size` remains
   validated positive for compatibility) and a portable `4x4` register-blocked
