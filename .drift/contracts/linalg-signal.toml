@@ -189,7 +189,7 @@ then.bool_output = true
 then.text_output = "cfg=191001|nonpow2=191003|short_fft=191003|zero=191002|overlap=191006|flush_len=191004"
 
 [approval]
-behavior_ref = "dr2b:cde4da3952ec"
+behavior_ref = "dr2b:50663f6206c1"
 assurance_ref = "dr2a:5b77acebe76a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T11:46:57Z
+at = 2026-12-16T15:06:36Z
