@@ -1,7 +1,7 @@
 Module {
 	name: 'linalg'
 	description: 'Explicit-policy dense linear algebra, signal processing, numerical optimization, and automatic differentiation for V'
-	version: '0.1.1'
+	version: '0.2.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/linalg'

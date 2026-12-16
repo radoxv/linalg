@@ -891,9 +891,392 @@ mut:
 	valid   bool
 }
 
+const chol_block_size = 32
+
+fn chol_pack_panel_mr4(src &f64, lda int, rows int, cols int, pack_ptr voidptr) {
+	unsafe {
+		mut pack := &f64(pack_ptr)
+		mut p_off := 0
+		mut i := 0
+		for rows - i >= 4 {
+			r0 := src + i * lda
+			r1 := src + (i + 1) * lda
+			r2 := src + (i + 2) * lda
+			r3 := src + (i + 3) * lda
+			for k := 0; k < cols; k++ {
+				pack[p_off] = r0[k]
+				pack[p_off + 1] = r1[k]
+				pack[p_off + 2] = r2[k]
+				pack[p_off + 3] = r3[k]
+				p_off += 4
+			}
+			i += 4
+		}
+		if i < rows {
+			rem := rows - i
+			for k := 0; k < cols; k++ {
+				for r := 0; r < rem; r++ {
+					pack[p_off + r] = src[(i + r) * lda + k]
+				}
+				for r := rem; r < 4; r++ {
+					pack[p_off + r] = 0.0
+				}
+				p_off += 4
+			}
+		}
+	}
+}
+
+fn chol_syrk_4x4_strict(b int, pa &f64, pb &f64, c_ptr voidptr, ldc int) {
+	unsafe {
+		mut c := &f64(c_ptr)
+		mut r0 := c
+		mut r1 := c + ldc
+		mut r2 := c + 2 * ldc
+		mut r3 := c + 3 * ldc
+		mut s00 := 0.0
+		mut s01 := 0.0
+		mut s02 := 0.0
+		mut s03 := 0.0
+		mut s10 := 0.0
+		mut s11 := 0.0
+		mut s12 := 0.0
+		mut s13 := 0.0
+		mut s20 := 0.0
+		mut s21 := 0.0
+		mut s22 := 0.0
+		mut s23 := 0.0
+		mut s30 := 0.0
+		mut s31 := 0.0
+		mut s32 := 0.0
+		mut s33 := 0.0
+		for k := 0; k < b; k++ {
+			ko := k * 4
+			a0 := pa[ko]
+			a1 := pa[ko + 1]
+			a2 := pa[ko + 2]
+			a3 := pa[ko + 3]
+			b0 := pb[ko]
+			b1 := pb[ko + 1]
+			b2 := pb[ko + 2]
+			b3 := pb[ko + 3]
+			s00 = math.fma(a0, b0, s00)
+			s01 = math.fma(a0, b1, s01)
+			s02 = math.fma(a0, b2, s02)
+			s03 = math.fma(a0, b3, s03)
+			s10 = math.fma(a1, b0, s10)
+			s11 = math.fma(a1, b1, s11)
+			s12 = math.fma(a1, b2, s12)
+			s13 = math.fma(a1, b3, s13)
+			s20 = math.fma(a2, b0, s20)
+			s21 = math.fma(a2, b1, s21)
+			s22 = math.fma(a2, b2, s22)
+			s23 = math.fma(a2, b3, s23)
+			s30 = math.fma(a3, b0, s30)
+			s31 = math.fma(a3, b1, s31)
+			s32 = math.fma(a3, b2, s32)
+			s33 = math.fma(a3, b3, s33)
+		}
+		r0[0] -= s00
+		r0[1] -= s01
+		r0[2] -= s02
+		r0[3] -= s03
+		r1[0] -= s10
+		r1[1] -= s11
+		r1[2] -= s12
+		r1[3] -= s13
+		r2[0] -= s20
+		r2[1] -= s21
+		r2[2] -= s22
+		r2[3] -= s23
+		r3[0] -= s30
+		r3[1] -= s31
+		r3[2] -= s32
+		r3[3] -= s33
+	}
+}
+
+fn chol_syrk_4x4_approx(b int, pa &f64, pb &f64, c_ptr voidptr, ldc int) {
+	unsafe {
+		mut c := &f64(c_ptr)
+		mut r0 := c
+		mut r1 := c + ldc
+		mut r2 := c + 2 * ldc
+		mut r3 := c + 3 * ldc
+		mut s00 := 0.0
+		mut s01 := 0.0
+		mut s02 := 0.0
+		mut s03 := 0.0
+		mut s10 := 0.0
+		mut s11 := 0.0
+		mut s12 := 0.0
+		mut s13 := 0.0
+		mut s20 := 0.0
+		mut s21 := 0.0
+		mut s22 := 0.0
+		mut s23 := 0.0
+		mut s30 := 0.0
+		mut s31 := 0.0
+		mut s32 := 0.0
+		mut s33 := 0.0
+		for k := 0; k < b; k++ {
+			ko := k * 4
+			a0 := pa[ko]
+			a1 := pa[ko + 1]
+			a2 := pa[ko + 2]
+			a3 := pa[ko + 3]
+			b0 := pb[ko]
+			b1 := pb[ko + 1]
+			b2 := pb[ko + 2]
+			b3 := pb[ko + 3]
+			s00 += a0 * b0
+			s01 += a0 * b1
+			s02 += a0 * b2
+			s03 += a0 * b3
+			s10 += a1 * b0
+			s11 += a1 * b1
+			s12 += a1 * b2
+			s13 += a1 * b3
+			s20 += a2 * b0
+			s21 += a2 * b1
+			s22 += a2 * b2
+			s23 += a2 * b3
+			s30 += a3 * b0
+			s31 += a3 * b1
+			s32 += a3 * b2
+			s33 += a3 * b3
+		}
+		r0[0] -= s00
+		r0[1] -= s01
+		r0[2] -= s02
+		r0[3] -= s03
+		r1[0] -= s10
+		r1[1] -= s11
+		r1[2] -= s12
+		r1[3] -= s13
+		r2[0] -= s20
+		r2[1] -= s21
+		r2[2] -= s22
+		r2[3] -= s23
+		r3[0] -= s30
+		r3[1] -= s31
+		r3[2] -= s32
+		r3[3] -= s33
+	}
+}
+
+fn chol_unblocked_panel(l_ptr voidptr, diag_orig_ptr &f64, n int, jb int, b int, piv_thresh f64, norm_inf f64, cfg FactorConfig) ! {
+	is_strict := cfg.fp_mode == .strict
+	recheck_band := piv_thresh + 1e-12 * norm_inf
+	unsafe {
+		mut lp := &f64(l_ptr)
+		for i := 0; i < b; i++ {
+			ri := (jb + i) * n + jb
+			for j := 0; j < i; j++ {
+				rj := (jb + j) * n + jb
+				mut sum := 0.0
+				if is_strict {
+					for k := 0; k < j; k++ {
+						sum = math.fma(lp[ri + k], lp[rj + k], sum)
+					}
+				} else {
+					for k := 0; k < j; k++ {
+						sum += lp[ri + k] * lp[rj + k]
+					}
+				}
+				lij := (lp[ri + j] - sum) / lp[rj + j]
+				if cfg.nan_policy == .reject && !math.is_finite(lij) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite entry in cholesky')
+				}
+				lp[ri + j] = lij
+			}
+			mut diag_sum := 0.0
+			if is_strict {
+				for k := 0; k < i; k++ {
+					lik := lp[ri + k]
+					diag_sum = math.fma(lik, lik, diag_sum)
+				}
+			} else {
+				for k := 0; k < i; k++ {
+					lik := lp[ri + k]
+					diag_sum += lik * lik
+				}
+			}
+			mut d := lp[ri + i] - diag_sum
+			// In .strict blocked panels (jb > 0), re-evaluate ambiguous pivots near piv_thresh
+			// against the original diagonal using sequential full-row FMA so panel-wise rounding
+			// cannot falsely accept a borderline indefinite or sub-threshold pivot.
+			if is_strict && jb > 0 && diag_orig_ptr != nil && math.is_finite(d) && d <= recheck_band {
+				row_full := (jb + i) * n
+				mut exact_sum := 0.0
+				for k := 0; k < jb + i; k++ {
+					lik := lp[row_full + k]
+					exact_sum = math.fma(lik, lik, exact_sum)
+				}
+				d = diag_orig_ptr[jb + i] - exact_sum
+			}
+			if !math.is_finite(d) {
+				if cfg.nan_policy == .reject {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite diagonal in cholesky')
+				}
+				return errors.new_literal(err_not_positive_definite, .invalid_input, 'non-finite diagonal in cholesky')
+			}
+			if d <= piv_thresh {
+				return errors.new_literal(err_not_positive_definite, .invalid_input, 'matrix is not positive definite')
+			}
+			lp[ri + i] = math.sqrt(d)
+		}
+	}
+}
+
+fn chol_trsm_panel(l_ptr voidptr, n int, jb int, b int, cfg FactorConfig) ! {
+	is_strict := cfg.fp_mode == .strict
+	s_base := jb + b
+	unsafe {
+		mut lp := &f64(l_ptr)
+		mut i := s_base
+		for n - i >= 4 {
+			mut r0 := lp + (i + 0) * n + jb
+			mut r1 := lp + (i + 1) * n + jb
+			mut r2 := lp + (i + 2) * n + jb
+			mut r3 := lp + (i + 3) * n + jb
+			for j := 0; j < b; j++ {
+				rj := lp + (jb + j) * n + jb
+				mut s0 := 0.0
+				mut s1 := 0.0
+				mut s2 := 0.0
+				mut s3 := 0.0
+				if is_strict {
+					for k := 0; k < j; k++ {
+						ljk := rj[k]
+						s0 = math.fma(r0[k], ljk, s0)
+						s1 = math.fma(r1[k], ljk, s1)
+						s2 = math.fma(r2[k], ljk, s2)
+						s3 = math.fma(r3[k], ljk, s3)
+					}
+				} else {
+					for k := 0; k < j; k++ {
+						ljk := rj[k]
+						s0 += r0[k] * ljk
+						s1 += r1[k] * ljk
+						s2 += r2[k] * ljk
+						s3 += r3[k] * ljk
+					}
+				}
+				ljj := rj[j]
+				v0 := (r0[j] - s0) / ljj
+				v1 := (r1[j] - s1) / ljj
+				v2 := (r2[j] - s2) / ljj
+				v3 := (r3[j] - s3) / ljj
+				if cfg.nan_policy == .reject && (!math.is_finite(v0) || !math.is_finite(v1)
+					|| !math.is_finite(v2) || !math.is_finite(v3)) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite entry in cholesky')
+				}
+				r0[j] = v0
+				r1[j] = v1
+				r2[j] = v2
+				r3[j] = v3
+			}
+			i += 4
+		}
+		for i < n {
+			mut ri := lp + i * n + jb
+			for j := 0; j < b; j++ {
+				rj := lp + (jb + j) * n + jb
+				mut sum := 0.0
+				if is_strict {
+					for k := 0; k < j; k++ {
+						sum = math.fma(ri[k], rj[k], sum)
+					}
+				} else {
+					for k := 0; k < j; k++ {
+						sum += ri[k] * rj[k]
+					}
+				}
+				lij := (ri[j] - sum) / rj[j]
+				if cfg.nan_policy == .reject && !math.is_finite(lij) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite entry in cholesky')
+				}
+				ri[j] = lij
+			}
+			i++
+		}
+	}
+}
+
+fn chol_syrk_trailing(l_ptr voidptr, pack_ptr voidptr, n int, jb int, b int, is_strict bool) {
+	s_base := jb + b
+	rem := n - s_base
+	n_panels := (rem + 3) / 4
+	unsafe {
+		mut lp := &f64(l_ptr)
+		pp := &f64(pack_ptr)
+		chol_pack_panel_mr4(lp + s_base * n + jb, n, rem, b, pack_ptr)
+		for pj := 0; pj < n_panels; pj++ {
+			jj := s_base + pj * 4
+			nr := if jj + 4 <= n { 4 } else { n - jj }
+			pb := pp + pj * 4 * b
+			// Diagonal triangle tile (pi == pj).
+			for r := 0; r < nr; r++ {
+				ri := jj + r
+				ar := lp + ri * n + jb
+				for cj := jj; cj <= ri; cj++ {
+					br := lp + cj * n + jb
+					mut s := 0.0
+					if is_strict {
+						for k := 0; k < b; k++ {
+							s = math.fma(ar[k], br[k], s)
+						}
+					} else {
+						for k := 0; k < b; k++ {
+							s += ar[k] * br[k]
+						}
+					}
+					lp[ri * n + cj] -= s
+				}
+			}
+			// Strictly below-diagonal tiles (pi > pj): full 4x4 packed microkernel + tail fallback.
+			for pi := pj + 1; pi < n_panels; pi++ {
+				ii := s_base + pi * 4
+				mr := if ii + 4 <= n { 4 } else { n - ii }
+				pa := pp + pi * 4 * b
+				if mr == 4 && nr == 4 {
+					c_tile := voidptr(lp + ii * n + jj)
+					if is_strict {
+						chol_syrk_4x4_strict(b, pa, pb, c_tile, n)
+					} else {
+						chol_syrk_4x4_approx(b, pa, pb, c_tile, n)
+					}
+				} else {
+					for r := 0; r < mr; r++ {
+						ri := ii + r
+						ar := lp + ri * n + jb
+						for cj := jj; cj < jj + nr; cj++ {
+							br := lp + cj * n + jb
+							mut s := 0.0
+							if is_strict {
+								for k := 0; k < b; k++ {
+									s = math.fma(ar[k], br[k], s)
+								}
+							} else {
+								for k := 0; k < b; k++ {
+									s += ar[k] * br[k]
+								}
+							}
+							lp[ri * n + cj] -= s
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // cholesky computes the lower-triangular L * L^T factorization of a symmetric
-// positive-definite square 2D CPU view a. Fails closed with err_not_positive_definite
-// when ||A||_inf == 0, |A_ij - A_ji| > cfg.symmetry_tol * ||A||_inf, or any pivot
+// positive-definite square 2D CPU view a, using unblocked factorization for small
+// matrices (n < 32) and right-looking blocked Cholesky with TRSM + packed SYRK
+// for larger matrices. Fails closed with err_not_positive_definite when
+// ||A||_inf == 0, |A_ij - A_ji| > cfg.symmetry_tol * ||A||_inf, or any pivot
 // satisfies d <= cfg.pivot_tol * ||A||_inf.
 pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 	cfg.validate()!
@@ -908,16 +1291,8 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 	if norm_inf == 0.0 {
 		return errors.new_literal(err_not_positive_definite, .invalid_input, 'zero matrix is not positive definite')
 	}
+	a_acc := resolve_matrix_access(a, m, n64)!
 	sym_thresh := cfg.symmetry_tol * norm_inf
-	for i in 0 .. n {
-		for j in (i + 1) .. n {
-			aij := a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }
-			aji := a.at_2d(i64(j), i64(i)) or { return translate_tensor_error(err) }
-			if math.abs(aij - aji) > sym_thresh {
-				return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric matrix in cholesky')
-			}
-		}
-	}
 	mut res := CholeskyFactor{
 		n:       n
 		l_data:  memory.buffer[f64](nn) or { return translate_memory_error(err) }
@@ -931,42 +1306,84 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 			res.destroy()
 		}
 	}
-	res.l_data.fill(0.0) or { return translate_memory_error(err) }
+	mut l_mv := res.l_data.as_mut_view() or { return translate_memory_error(err) }
+	l_ptr := unsafe { l_mv.raw_mut_ptr() }
+	if a_acc.direct {
+		rs := a_acc.row_stride
+		cs := a_acc.col_stride
+		unsafe {
+			mut lp := &f64(l_ptr)
+			for i := 0; i < n; i++ {
+				row_off := i * n
+				for j := 0; j < i; j++ {
+					aij := a_acc.ptr[i * rs + j * cs]
+					aji := a_acc.ptr[j * rs + i * cs]
+					if math.abs(aij - aji) > sym_thresh {
+						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric matrix in cholesky')
+					}
+					lp[row_off + j] = 0.5 * (aij + aji)
+				}
+				lp[row_off + i] = a_acc.ptr[i * rs + i * cs]
+				for j := i + 1; j < n; j++ {
+					lp[row_off + j] = 0.0
+				}
+			}
+		}
+	} else {
+		unsafe {
+			mut lp := &f64(l_ptr)
+			for i := 0; i < n; i++ {
+				row_off := i * n
+				for j := 0; j < i; j++ {
+					aij := a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }
+					aji := a.at_2d(i64(j), i64(i)) or { return translate_tensor_error(err) }
+					if math.abs(aij - aji) > sym_thresh {
+						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric matrix in cholesky')
+					}
+					lp[row_off + j] = 0.5 * (aij + aji)
+				}
+				lp[row_off + i] = a.at_2d(i64(i), i64(i)) or { return translate_tensor_error(err) }
+				for j := i + 1; j < n; j++ {
+					lp[row_off + j] = 0.0
+				}
+			}
+		}
+	}
 	piv_thresh := cfg.pivot_tol * norm_inf
-	for i in 0 .. n {
-		for j in 0 .. i {
-			mut sum := 0.0
-			for k in 0 .. j {
-				lik := res.l_data.at(i * n + k) or { return translate_memory_error(err) }
-				ljk := res.l_data.at(j * n + k) or { return translate_memory_error(err) }
-				sum = mul_add_f64(lik, ljk, sum, cfg.fp_mode)
+	if n < chol_block_size {
+		chol_unblocked_panel(l_ptr, unsafe { nil }, n, 0, n, piv_thresh, norm_inf, cfg)!
+	} else {
+		mut diag_orig := memory.buffer[f64](n) or { return translate_memory_error(err) }
+		defer {
+			diag_orig.destroy()
+		}
+		mut diag_mv := diag_orig.as_mut_view() or { return translate_memory_error(err) }
+		diag_ptr := unsafe { &f64(diag_mv.raw_mut_ptr()) }
+		unsafe {
+			lp := &f64(l_ptr)
+			mut dp := &f64(diag_mv.raw_mut_ptr())
+			for i := 0; i < n; i++ {
+				dp[i] = lp[i * n + i]
 			}
-			aij := 0.5 * ((a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }) +
-				(a.at_2d(i64(j), i64(i)) or { return translate_tensor_error(err) }))
-			ljj := res.l_data.at(j * n + j) or { return translate_memory_error(err) }
-			lij := (aij - sum) / ljj
-			if cfg.nan_policy == .reject && !math.is_finite(lij) {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite entry in cholesky')
+		}
+		n_panels_max := (n - 1) / 4 + 1
+		pack_len := checked_mul_dim(n_panels_max * 4, chol_block_size)!
+		mut pack_buf := memory.buffer[f64](pack_len) or { return translate_memory_error(err) }
+		defer {
+			pack_buf.destroy()
+		}
+		mut pack_mv := pack_buf.as_mut_view() or { return translate_memory_error(err) }
+		pack_ptr := unsafe { pack_mv.raw_mut_ptr() }
+		is_strict := cfg.fp_mode == .strict
+		for jb := 0; jb < n; {
+			b := if n - jb < chol_block_size { n - jb } else { chol_block_size }
+			chol_unblocked_panel(l_ptr, diag_ptr, n, jb, b, piv_thresh, norm_inf, cfg)!
+			if jb + b < n {
+				chol_trsm_panel(l_ptr, n, jb, b, cfg)!
+				chol_syrk_trailing(l_ptr, pack_ptr, n, jb, b, is_strict)
 			}
-			res.l_data.set(i * n + j, lij) or { return translate_memory_error(err) }
+			jb += b
 		}
-		mut diag_sum := 0.0
-		for k in 0 .. i {
-			lik := res.l_data.at(i * n + k) or { return translate_memory_error(err) }
-			diag_sum = mul_add_f64(lik, lik, diag_sum, cfg.fp_mode)
-		}
-		aii := a.at_2d(i64(i), i64(i)) or { return translate_tensor_error(err) }
-		d := aii - diag_sum
-		if !math.is_finite(d) {
-			if cfg.nan_policy == .reject {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite diagonal in cholesky')
-			}
-			return errors.new_literal(err_not_positive_definite, .invalid_input, 'non-finite diagonal in cholesky')
-		}
-		if d <= piv_thresh {
-			return errors.new_literal(err_not_positive_definite, .invalid_input, 'matrix is not positive definite')
-		}
-		res.l_data.set(i * n + i, math.sqrt(d)) or { return translate_memory_error(err) }
 	}
 	res.valid = true
 	ok = true

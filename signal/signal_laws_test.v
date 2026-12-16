@@ -492,3 +492,129 @@ fn test_law_resampler_dc_antialias_and_chunk_invariance() {
 	}
 	assert max_amp < 0.05
 }
+
+fn check_fft_fir_differential_equivalence(m_taps int, sig_len int, chunk_pattern []int, mut rng random.Rng) ! {
+	mut taps := []f64{cap: m_taps}
+	mut x := []f64{cap: sig_len}
+	defer {
+		unsafe {
+			taps.free()
+			x.free()
+		}
+	}
+	for _ in 0 .. m_taps {
+		taps << rng.uniform_f64(-0.5, 0.5)!
+	}
+	for _ in 0 .. sig_len {
+		x << rng.uniform_f64(-1.0, 1.0)!
+	}
+	fft_sz := recommended_fft_fir_size(m_taps)!
+	mut dir := new_fir_filter(FirConfig{
+		sample_rate_hz: 48000.0
+		taps:           taps
+		nan_policy:     .reject
+	})!
+	defer {
+		dir.destroy()
+	}
+	mut ols := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 48000.0
+		taps:           taps
+		fft_size:       fft_sz
+		nan_policy:     .reject
+	})!
+	defer {
+		ols.destroy()
+	}
+	mut y_dir := []f64{len: sig_len}
+	defer {
+		unsafe { y_dir.free() }
+	}
+	mut y_ols := []f64{len: sig_len}
+	defer {
+		unsafe { y_ols.free() }
+	}
+	dir.process_into(x, mut y_dir, .forbid_overlap)!
+	// Stream through FftFirFilter using the arbitrary chunk_pattern (including 1-sample, < M, multi-block).
+	mut pos := 0
+	mut pat_idx := 0
+	for pos < sig_len {
+		want := chunk_pattern[pat_idx % chunk_pattern.len]
+		c := if pos + want <= sig_len { want } else { sig_len - pos }
+		ols.process_into(x[pos..pos + c], mut y_ols[pos..pos + c], .forbid_overlap)!
+		pos += c
+		pat_idx++
+	}
+	mut max_err := 0.0
+	mut max_ref := 0.0
+	for i := 0; i < sig_len; i++ {
+		assert math.is_finite(y_ols[i]) && math.is_finite(y_dir[i])
+		e := math.abs(y_ols[i] - y_dir[i])
+		if e > max_err {
+			max_err = e
+		}
+		a := math.abs(y_dir[i])
+		if a > max_ref {
+			max_ref = a
+		}
+	}
+	rel := max_err / (max_ref + 1.0)
+	assert math.is_finite(rel) && rel <= 1e-11
+
+	// Verify reset() on deliberately primed (non-zero) history reproduces fresh single-call output.
+	ols.reset()
+	mut y_reset := []f64{len: sig_len}
+	defer {
+		unsafe { y_reset.free() }
+	}
+	ols.process_into(x, mut y_reset, .forbid_overlap)!
+	for i := 0; i < sig_len; i++ {
+		assert math.is_finite(y_reset[i])
+		assert math.abs(y_reset[i] - y_dir[i]) / (max_ref + 1.0) <= 1e-11
+	}
+
+	// Tail flush of length M - 1 matches feeding M - 1 zeros into direct FirFilter.
+	ov := m_taps - 1
+	mut zeros := []f64{len: ov, init: 0.0}
+	defer {
+		unsafe { zeros.free() }
+	}
+	mut tail_dir := []f64{len: ov}
+	defer {
+		unsafe { tail_dir.free() }
+	}
+	mut tail_ols := []f64{len: ov}
+	defer {
+		unsafe { tail_ols.free() }
+	}
+	dir.process_into(zeros, mut tail_dir, .forbid_overlap)!
+	ols.flush_into(mut tail_ols)!
+	mut max_tail_err := 0.0
+	for i := 0; i < ov; i++ {
+		assert math.is_finite(tail_ols[i]) && math.is_finite(tail_dir[i])
+		e := math.abs(tail_ols[i] - tail_dir[i])
+		if e > max_tail_err {
+			max_tail_err = e
+		}
+	}
+	assert math.is_finite(max_tail_err) && max_tail_err / (max_ref + 1.0) <= 1e-11
+
+	// Second flush emits all zeros deterministically.
+	ols.flush_into(mut tail_ols)!
+	for i := 0; i < ov; i++ {
+		assert math.is_finite(tail_ols[i]) && math.abs(tail_ols[i]) <= 1e-14
+	}
+}
+
+fn test_law_fft_fir_overlap_save_differential_oracle() ! {
+	mut rng := random.seeded(random.seed_from_u64(0x516a_3501), .xoshiro256ss_v1)!
+	// Arbitrary chunk sizes: 1-sample, small primes, < M, non-multiple, and multi-block.
+	pattern := [1, 1, 3, 7, 13, 37, 129, 513, 1500]
+	defer {
+		unsafe { pattern.free() }
+	}
+	// Filter lengths M = 64, 256, 1024 as required by AD-35 differential oracle.
+	check_fft_fir_differential_equivalence(64, 2500, pattern, mut rng)!
+	check_fft_fir_differential_equivalence(256, 3500, pattern, mut rng)!
+	check_fft_fir_differential_equivalence(1024, 5000, pattern, mut rng)!
+}

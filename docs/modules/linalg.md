@@ -31,7 +31,7 @@ inversion.
 
 ## Policies & Configurations
 
-- `pub const version = '0.1.1'`
+- `pub const version = '0.2.0'`
 - `pub enum NormKind { unset, l1, l2, linf, frobenius }`
 - `pub enum TriangularKind { unset, lower, upper }`
 - `pub enum DiagonalKind { unset, non_unit, unit }`
@@ -42,7 +42,7 @@ inversion.
   - `new_factor_config(fp_mode, nan_policy, pivot_tol, symmetry_tol) !FactorConfig`
   - `strict_factor_config() FactorConfig` (explicit named preset: `.strict`, `.reject`, `pivot_tol: 1e-12`, `symmetry_tol: 1e-12`).
 - `pub struct GemmConfig { pub: trans_a TransposeOp, trans_b TransposeOp, alpha f64, beta f64, fp_mode kernels.FpMode, nan_policy kernels.NanPolicy, block_size int }`
-  - `validate() !` rejects `.unset` enums, `block_size <= 0`, and non-finite `alpha`/`beta` under `.reject`.
+  - `validate() !` rejects `.unset` enums, `block_size <= 0`, and non-finite `alpha`/`beta` under `.reject` (`block_size` is validated for backwards compatibility; `gemm_into` uses internal `MC=64, KC=256, NC=256` packed `4x4` tiles).
   - `strict_gemm_config(block_size int) !GemmConfig` (`.no_trans`, `.no_trans`, `alpha: 1.0`, `beta: 0.0`, `.strict`, `.reject`, `block_size`).
 
 ## Dense Constructors (Returning `tensor.Tensor[f64]`)
@@ -61,7 +61,7 @@ inversion.
 - `vector_norm(v tensor.TensorView[f64], kind NormKind, nan_policy kernels.NanPolicy) !f64` (accepts `.l1`, `.l2`, `.linf`; rejects `.frobenius` with `err_invalid_policy`; overflow-safe scaled L2).
 - `matrix_norm(a tensor.TensorView[f64], kind NormKind, nan_policy kernels.NanPolicy) !f64` (accepts `.l1`, `.linf`, `.frobenius`; rejects `.l2` with `err_invalid_policy`).
 - `gemv_into(a tensor.TensorView[f64], x tensor.TensorView[f64], mut dst tensor.TensorMutView[f64], trans TransposeOp, alpha f64, beta f64, mode kernels.FpMode, nan_policy kernels.NanPolicy) !` (when `beta == 0.0`, existing `dst` entries are not read)
-- `gemm_into(a tensor.TensorView[f64], b tensor.TensorView[f64], mut dst tensor.TensorMutView[f64], cfg GemmConfig) !` (cache-blocked $i$-$p$-$j$ tiling with tile size `cfg.block_size`; when `cfg.beta == 0.0`, existing `dst` entries are not read; strictly disjoint `dst`; error-atomic)
+- `gemm_into(a tensor.TensorView[f64], b tensor.TensorView[f64], mut dst tensor.TensorMutView[f64], cfg GemmConfig) !` (L1/L2 packed-panel `4x4` register-blocked GEMM preserving explicit `math.fma` order in `.strict`; when `cfg.beta == 0.0`, existing `dst` entries are not read; strictly disjoint `dst`; error-atomic)
 - `gemm(a tensor.TensorView[f64], b tensor.TensorView[f64], cfg GemmConfig, order tensor.MemoryOrder) !tensor.Tensor[f64]` (requires `cfg.beta == 0.0`, failing closed with `err_invalid_policy` otherwise)
 - `trsv_into(a tensor.TensorView[f64], b tensor.TensorView[f64], mut dst tensor.TensorMutView[f64], tri TriangularKind, diag DiagonalKind, trans TransposeOp, cfg FactorConfig) !` (when `diag == .unit`, stored diagonal entries are ignored; error-atomic: stages results before committing to `dst`)
 
@@ -96,7 +96,7 @@ when $s == 0.0$, LU fails with `err_singular_matrix`, Cholesky fails with
     `solve_least_squares(b tensor.TensorView[f64]) !tensor.Tensor[f64]`,
     `destroy()`.
 - **`CholeskyFactor` (SPD $A = L L^T$, square $n \times n$, $n \ge 1$):**
-  - `cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor` (verifies $\|A\|_\infty > 0$, $|A_{ij} - A_{ji}| \le \text{cfg.symmetry\_tol} \cdot \|A\|_\infty$, and positive pivots $d > \text{cfg.pivot\_tol} \cdot \|A\|_\infty$).
+  - `cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor` (uses unblocked factorization for $n < 32$ and right-looking blocked Cholesky with TRSM and packed `4x4` SYRK for $n \ge 32$; verifies $\|A\|_\infty > 0$, $|A_{ij} - A_{ji}| \le \text{cfg.symmetry\_tol} \cdot \|A\|_\infty$, averages $(A_{ij}+A_{ji})/2$, and enforces positive pivots $d > \text{cfg.pivot\_tol} \cdot \|A\|_\infty$ with exact sequential strict-FMA verification against the original diagonal for borderline `.strict` pivots).
   - `is_valid() bool`, `dim() int`, `log_determinant() !f64`, `rcond_l1() !f64`,
     `copy_l_into(mut dst tensor.TensorMutView[f64]) !`,
     `solve_into(b tensor.TensorView[f64], mut dst tensor.TensorMutView[f64]) !`,

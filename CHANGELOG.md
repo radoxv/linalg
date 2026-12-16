@@ -4,6 +4,34 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+- `linalg` (`blas.v`): Replace scalar `gemm_into` inner loop with L1/L2 cache-tiled
+  packed `A`/`B` panels (`MC=64, KC=256, NC=256`; `GemmConfig.block_size` remains
+  validated positive for compatibility) and a portable `4x4` register-blocked
+  microkernel, plus fast logical-order contiguous pointer scans in `matrix_norm`
+  and `gemm_into` with strided `TensorView` fallback. Preserves explicit
+  `math.fma` accumulation order along `p` in `.strict` mode (0 ULP parity with
+  direct FMA reference), `NanPolicy.reject`/`.propagate`, `AliasPolicy`
+  disjointness, transpose flags, `alpha == 0` input validation, `beta == ±0`
+  non-reading semantics, and bit-exact error atomicity.
+- `linalg` (`factor.v`): Accelerate `cholesky` with unblocked pointer kernels
+  for small matrices (`n < 32`, bit-identical to `0.1.1`) and right-looking
+  blocked Cholesky (`nb = 32`) using 4-row unrolled TRSM and packed `4x4` SYRK
+  trailing updates for larger matrices (`n >= 32`; deterministic panel-wise
+  updates with exact sequential strict-FMA verification against the original
+  diagonal on borderline `.strict` pivots near `piv_thresh`), preserving symmetry
+  averaging within `symmetry_tol` and `err_not_positive_definite` rejection.
+- `linalg.signal` (`signal/filter.v`): Add opt-in streaming overlap-save FFT
+  convolution (`FftFirConfig`, `FftFirFilter`, `new_fft_fir_filter`,
+  `recommended_fft_fir_size`) with half-length real-FFT packing over `FftPlan`,
+  exact binary-exponent scaling for extreme magnitudes, causal direct fallback on
+  non-finite blocks under `.propagate`, `process_into`, explicit `order()`-sample
+  tail `flush_into`, `reset`, and idempotent `destroy()` (0 leaks under `-gc none`
+  ASan/LSan/UBSan), while keeping direct `FirFilter` unchanged.
+- DRIFT contracts: Add 2 dedicated `FftFirFilter` cases in
+  `.drift/contracts/linalg-signal.toml` (5 contracts / 58 cases) with bound
+  proof tests in `tools/drift/tests/linalg_signal_drift_test.v`.
+- Version: Bump library version to `0.2.0` (`v.mod`, `linalg.version`).
+
 ## 0.1.1
 
 - `linalg.signal` (`signal/fft.v`): Add Stockham auto-sort mixed-radix `2 / 3 / 5`

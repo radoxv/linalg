@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "linalg-signal"
-intent = "Verify radix-2 Cooley-Tukey and Bluestein arbitrary-length FFT plans, explicit normalization and Parseval conservation, overflow-safe bin frequencies, periodic vs symmetric Window weights and ENBW, stateful FIR filtering and reset, Schur-Cohn IIR BIBO stability in validate() and constructor, polyphase FIR Resampler rate/DC/anti-alias/streaming, and bit-exact error atomicity."
+intent = "Verify radix-2 Cooley-Tukey and Bluestein arbitrary-length FFT plans, explicit normalization and Parseval conservation, overflow-safe bin frequencies, periodic vs symmetric Window weights and ENBW, stateful FIR filtering, overlap-save FftFirFilter, and reset, Schur-Cohn IIR BIBO stability in validate() and constructor, polyphase FIR Resampler rate/DC/anti-alias/streaming, and bit-exact error atomicity."
 
 [use]
 profile = "linalg-api@1"
@@ -160,6 +160,33 @@ then.ok = false
 then.error_code = "191001"
 then.category = "invalid_input"
 then.text_output = "fft=191001|win=191001|fir=191002|iir=191002|res=191002"
+
+[cases.fft-fir-overlap-save-stream-flush-and-reset]
+at = ["unit"]
+writes = ["dst", "filter_state"]
+when.operation = "fft_fir_stream_flush"
+when.int_arg = 16
+when.samples = [0.5, 0.25, 0.125, -0.125]
+when.samples_b = [2.0, -1.0, 4.0, 0.5, -2.0, 1.5, 3.0]
+when.float_tol = 1e-11
+then.ok = true
+then.error_code = ""
+then.int_output = 13
+then.int_secondary = 3
+then.bool_output = true
+
+[cases.fft-fir-nan-and-config-fail-closed-atomic]
+at = ["unit"]
+writes = []
+when.operation = "fft_fir_nan_and_config"
+when.int_arg = 8
+when.samples = [0.5, 0.25, 0.25]
+when.samples_b = [9.0, 9.0]
+then.ok = false
+then.error_code = "191005"
+then.category = "invalid_input"
+then.bool_output = true
+then.text_output = "cfg=191001|nonpow2=191003|short_fft=191003|zero=191002|overlap=191006|flush_len=191004"
 
 [approval]
 behavior_ref = "dr2b:cde4da3952ec"

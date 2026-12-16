@@ -65,13 +65,21 @@ BIBO-stability-verified `IirFilter`, and polyphase rational FIR `Resampler`.
   - `blackman(n int, sym WindowSymmetry) !Window`
   - `is_valid() bool`, `len() int`, `kind() WindowKind`, `symmetry() WindowSymmetry`, `at(index int) !f64`, `coherent_gain() f64`, `enbw() ?f64` (`none` when uninitialized or `sum(w) == 0`, e.g. symmetric length-2 Hann), `as_view() memory.View[f64]`, `copy_into(mut dst []f64) !int`, `apply_into(samples []f64, mut dst []f64, alias memory.AliasPolicy, nan_policy kernels.NanPolicy) !`, `destroy()`.
 
-## `FirFilter` & `IirFilter` (`signal/filter.v`)
+## `FirFilter`, `FftFirFilter`, & `IirFilter` (`signal/filter.v`)
 
 - `pub struct FirConfig { pub: sample_rate_hz f64, taps []f64, nan_policy kernels.NanPolicy }` with `validate() !`.
-- `FirFilter` (single owner; idempotent `destroy()`):
+- `FirFilter` (direct-form single owner; idempotent `destroy()`):
   - `new_fir_filter(cfg FirConfig) !FirFilter`
   - `is_valid() bool`, `order() int`, `tap_count() int`, `sample_rate_hz() f64`, `group_delay_samples() f64` (`f64(taps.len - 1) / 2.0`),
     `process_sample(x f64) !f64`, `process_into(input []f64, mut dst []f64, alias memory.AliasPolicy) !` (error-atomic; `.allow_overlap` stages safely for both exact in-place and shifted overlaps), `reset()`, `destroy()`.
+- `recommended_fft_fir_size(tap_count int) !int` (returns a power-of-two `fft_size` suited for overlap-save filtering, targeting $\ge 4 \cdot \text{tap\_count}$ with floor `64` and cap `max_fft_len`; rejects `tap_count <= 0` with `err_invalid_length` and `> max_fft_len` with `err_limit_exceeded`).
+- `pub struct FftFirConfig { pub: sample_rate_hz f64, taps []f64, fft_size int, nan_policy kernels.NanPolicy }` with `validate() !` (rejects `.unset` `nan_policy`, non-positive/non-finite `sample_rate_hz`, empty or non-finite `taps`, non-power-of-two `fft_size`, `fft_size < taps.len`, and `fft_size > max_fft_len`).
+- `FftFirFilter` (opt-in causal streaming overlap-save FFT FIR filter with half-length real-FFT packing; single owner; idempotent `destroy()`):
+  - `new_fft_fir_filter(cfg FftFirConfig) !FftFirFilter` (uses exact binary-exponent `frexp`/`ldexp` scaling for extreme tap magnitudes and exact direct evaluation for 1-tap filters)
+  - `is_valid() bool`, `order() int`, `tap_count() int`, `fft_size() int`, `block_size() int` (`fft_size - (tap_count - 1)`), `sample_rate_hz() f64`, `group_delay_samples() f64`,
+    `process_into(input []f64, mut dst []f64, alias memory.AliasPolicy) !` (0 heap allocations when `input.len <= block_size()`; causal equivalence with `FirFilter` across arbitrary chunk sizes within block-norm-relative FFT tolerance $O(\epsilon \|h\|_2 \|x_{\text{block}}\|_2 \log N_{\text{fft}})$, falling back to exact causal direct convolution on blocks containing non-finite inputs under `.propagate`; error-atomic on caller `dst` and observable overlap history, excluding disposable internal scratch; `.allow_overlap` stages safely for both exact in-place and shifted overlaps),
+    `flush_into(mut dst []f64) !` (emits the `order()`-sample linear-convolution tail by feeding `order()` trailing zeros and leaves internal history zeroed so a second flush emits all zeros; rejects `dst.len != order()` with `err_length_mismatch` without mutating state or `dst`),
+    `reset()`, `destroy()`.
 - `design_lowpass_fir_into(sample_rate_hz f64, cutoff_hz f64, mut dst []f64, window_kind WindowKind) !` (canonical `(inputs..., mut dst, policy)` order; windowed-sinc symmetric linear-phase FIR normalized to unity DC gain; rejects non-normalizable zero-sum tapers such as symmetric length-2 Hann with `err_invalid_length` without mutating `dst`).
 - `pub struct IirConfig { pub: sample_rate_hz f64, b []f64, a []f64, stability_margin f64, nan_policy kernels.NanPolicy }`
   - `validate() !` rejects empty `b`/`a`, non-finite coefficients, `a[0] == 0.0`, non-finite `b[j]/a[0]` or `a[j]/a[0]`, `stability_margin` outside `(0.0, 1.0)`, and any denominator $P(z) = a_0 z^m + \dots + a_m$ whose scaled polynomial $Q(w) = P(r w) / (a_0 r^m)$ ($r = 1 - \text{stability\_margin}$) fails the Schur-Cohn reflection-coefficient recursion ($|k_d| < 1$ and finite at every step; constant denominators have no poles and pass).

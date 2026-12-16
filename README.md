@@ -91,14 +91,14 @@ verified leak-free under `-gc none` with `make lsan`.
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [Linalg](docs/modules/linalg.md) | `import linalg` | Dense `f64` vectors/matrices over `tensor`, `gemv_into`, blocked `gemm_into`, `LuFactor`, `QrFactor`, `CholeskyFactor`, `solve` |
-| [Signal](docs/modules/signal.md) | `import linalg.signal` | `Complex`, radix-2/mixed-radix (2/3/5)/Bluestein `FftPlan`, `Window`, `FirFilter`, stability-checked `IirFilter`, polyphase `Resampler` |
+| [Linalg](docs/modules/linalg.md) | `import linalg` | Dense `f64` vectors/matrices over `tensor`, `gemv_into`, packed-panel `gemm_into`, `LuFactor`, `QrFactor`, blocked `CholeskyFactor`, `solve` |
+| [Signal](docs/modules/signal.md) | `import linalg.signal` | `Complex`, radix-2/mixed-radix (2/3/5)/Bluestein `FftPlan`, `Window`, `FirFilter`, overlap-save `FftFirFilter`, stability-checked `IirFilter`, polyphase `Resampler` |
 | [Optimize](docs/modules/optimize.md) | `import linalg.optimize` | Two-phase Simplex LP (`Problem`, `Solver`, `Solution`), Barzilai-Borwein projected gradient, L-BFGS, context cancellation |
 | [Autodiff](docs/modules/autodiff.md) | `import linalg.autodiff` | Forward-mode `Dual`, reverse-mode `Tape` with generational `Var` handles, `GradientCheckConfig`/`GradientCheckReport` |
 
 ## Scope & Limits
 
-- **Host CPU `f64` only in `v0.1.1`:** non-CPU `tensor.Device` views return `err_unsupported_device`; decompositions cover LU, QR, and Cholesky (no SVD or eigensolver in `v0.1.1`).
+- **Host CPU `f64` only in `v0.2.0`:** non-CPU `tensor.Device` views return `err_unsupported_device`; decompositions cover LU, QR, and Cholesky (no SVD or eigensolver in `v0.2.0`).
 - **Continuous optimization only:** `linalg.optimize` handles dense LP and smooth/box-constrained problems (no integer/MIP branch-and-bound); `SolveStatus` never conflates `.approximate` or limit hits with `.optimal`.
 - **Autodiff conventions:** `abs(0.0)` uses subgradient `0.0`; singular derivatives (`sqrt(0.0)`, `ln(<= 0)`, division by zero) return errors.
 
@@ -112,8 +112,8 @@ verified leak-free under `-gc none` with `make lsan`.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 56
-cases, all owner-approved). Install `base`, `memory`, `kernels`, and `tensor`
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 58
+cases). Install `base`, `memory`, `kernels`, and `tensor`
 in `~/.vmodules` or as sibling checkouts.
 
 ```sh
