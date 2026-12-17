@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan lint tsan check check-ci-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -99,6 +99,22 @@ bridge-provenance:
 	sha256sum -c --quiet tools/drift/bridges/drift_v/PROVENANCE.sha256
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint drift-check drift-gate bridge-provenance
+
+
+TSAN_TESTS := autodiff/autodiff_test.v optimize/optimize_test.v
+
+tsan: vmod-shim
+	@mkdir -p .build/tsan
+	@for f in $(TSAN_TESTS); do \
+		slug="$${f%.v}"; \
+		slug="$${slug//\//_}"; \
+		out=".build/tsan/$$slug"; \
+		echo "[tsan] $$f"; \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O0 -fsanitize=thread' -o "$$out" "$$f"; \
+		TSAN_OPTIONS=halt_on_error=1 setarch "$$(uname -m)" -R "$$out"; \
+	done
+
+check-ci: check tsan
 
 package:
 	tools/package.sh linalg '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')
