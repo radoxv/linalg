@@ -31,7 +31,7 @@ inversion.
 
 ## Policies & Configurations
 
-- `pub const version = '0.2.1'`
+- `pub const version = '0.2.2'`
 - `pub enum NormKind { unset, l1, l2, linf, frobenius }`
 - `pub enum TriangularKind { unset, lower, upper }`
 - `pub enum DiagonalKind { unset, non_unit, unit }`

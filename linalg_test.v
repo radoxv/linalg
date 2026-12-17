@@ -11,7 +11,7 @@ fn approx_eq(a f64, b f64, tol f64) bool {
 }
 
 fn test_linalg_policies_and_constructors() {
-	assert version == '0.2.1'
+	assert version == '0.2.2'
 	strict := strict_factor_config()
 	strict.validate() or {
 		errors.destroy_error(err)
