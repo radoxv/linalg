@@ -243,30 +243,56 @@ pub fn (p &Problem) max_constraint_violation(x []f64) !f64 {
 	}
 	for i := 0; i < p.n_constraints; i++ {
 		base_idx := i * p.limits.max_vars
-		mut lhs := 0.0
+		mut sum := 0.0
+		mut comp := 0.0
 		for j := 0; j < p.n_vars; j++ {
 			aij := p.a_coeffs.at(base_idx + j) or { return translate_memory_error(err) }
-			lhs += aij * x[j]
+			xj := x[j]
+			prod := aij * xj
+			if !math.is_finite(prod) {
+				return math.nan()
+			}
+			perr := math.fma(aij, xj, -prod)
+			s_next := sum + prod
+			if !math.is_finite(s_next) {
+				return math.nan()
+			}
+			bv := s_next - sum
+			serr := (sum - (s_next - bv)) + (prod - bv)
+			sum = s_next
+			comp += serr + perr
+		}
+		if !math.is_finite(sum + comp) {
+			return math.nan()
 		}
 		rhs := p.c_rhs.at(i) or { return translate_memory_error(err) }
+		s_rhs := sum - rhs
+		mut diff := 0.0
+		if math.is_finite(s_rhs) {
+			bv := s_rhs - sum
+			serr := (sum - (s_rhs - bv)) + (-rhs - bv)
+			diff = s_rhs + (comp + serr)
+		} else {
+			diff = s_rhs
+		}
 		raw_kind := p.c_kinds.at(i) or { return translate_memory_error(err) }
 		kind := decode_constraint_kind(raw_kind)!
 		mut viol := 0.0
 		match kind {
 			.le {
-				viol = lhs - rhs
+				viol = diff
 			}
 			.ge {
-				viol = rhs - lhs
+				viol = -diff
 			}
 			.eq {
-				viol = math.abs(lhs - rhs)
+				viol = math.abs(diff)
 			}
 			.unset {
 				return errors.new_literal(err_internal, .internal, 'invalid stored constraint kind')
 			}
 		}
-		if viol > max_v {
+		if viol > max_v || math.is_nan(viol) {
 			max_v = viol
 		}
 	}
@@ -383,12 +409,24 @@ fn check_lp_ctx(ctx &bctx.Context, problem_id u64, n_vars int, iters int) !(bool
 	return false, Solution{}
 }
 
-fn simplex_pivot(mut tab []f64, stride int, n_rows int, n_cols int, mut basis []int, active_row []bool, r_piv int, c_piv int) {
+const lp_smallest_normal_f64 = 2.2250738585072014e-308
+
+fn simplex_pivot(mut tab []f64, stride int, n_rows int, n_cols int, mut basis []int, active_row []bool, is_art []bool, r_piv int, c_piv int) bool {
 	piv_off := r_piv * stride
 	piv := tab[piv_off + c_piv]
-	inv_piv := 1.0 / piv
+	if !math.is_finite(piv) || piv == 0.0 {
+		return false
+	}
 	for j := 0; j <= n_cols; j++ {
-		tab[piv_off + j] *= inv_piv
+		old := tab[piv_off + j]
+		if old != 0.0 {
+			next := old / piv
+			if (j == n_cols || !is_art[j])
+				&& (math.abs(next) < lp_smallest_normal_f64 || !math.is_finite(next)) {
+				return false
+			}
+			tab[piv_off + j] = next
+		}
 	}
 	tab[piv_off + c_piv] = 1.0
 	for i := 0; i <= n_rows; i++ {
@@ -399,12 +437,29 @@ fn simplex_pivot(mut tab []f64, stride int, n_rows int, n_cols int, mut basis []
 		factor := tab[row_off + c_piv]
 		if factor != 0.0 {
 			for j := 0; j <= n_cols; j++ {
-				tab[row_off + j] -= factor * tab[piv_off + j]
+				if j == c_piv {
+					continue
+				}
+				pv := tab[piv_off + j]
+				if pv != 0.0 {
+					checked := j == n_cols || !is_art[j]
+					prod := factor * pv
+					if checked && (!math.is_finite(prod) || prod == 0.0
+						|| (i < n_rows && math.abs(prod) < lp_smallest_normal_f64)) {
+						return false
+					}
+					updated := tab[row_off + j] - prod
+					if checked && !math.is_finite(updated) {
+						return false
+					}
+					tab[row_off + j] = updated
+				}
 			}
 			tab[row_off + c_piv] = 0.0
 		}
 	}
 	basis[r_piv] = c_piv
+	return true
 }
 
 fn reconstruct_lp_primal(p &Problem, y []f64, var_kind []int, y_pos_col []int, y_neg_col []int, mut x []f64) ! {
@@ -426,6 +481,240 @@ fn reconstruct_lp_primal(p &Problem, y []f64, var_kind []int, y_pos_col []int, y
 			}
 		}
 	}
+}
+
+fn lp_scaled_dot2(p &Problem, row_base int, use_costs bool, sense_sign f64, d []f64) !(f64, f64) {
+	mut has_ceiling := false
+	mut exp_ceiling := 0
+	for {
+		mut has_nz := false
+		mut max_exp := 0
+		for j := 0; j < p.n_vars; j++ {
+			dj := d[j]
+			if dj == 0.0 {
+				continue
+			}
+			aj := if use_costs {
+				sense_sign * (p.costs.at(j) or { return translate_memory_error(err) })
+			} else {
+				p.a_coeffs.at(row_base + j) or { return translate_memory_error(err) }
+			}
+			if aj == 0.0 {
+				continue
+			}
+			_, ea := math.frexp(aj)
+			_, ed := math.frexp(dj)
+			ep := ea + ed
+			if has_ceiling && ep >= exp_ceiling {
+				continue
+			}
+			if !has_nz || ep > max_exp {
+				max_exp = ep
+				has_nz = true
+			}
+		}
+		if !has_nz {
+			return 0.0, 0.0
+		}
+		band_floor := max_exp - 1000
+		mut sum := 0.0
+		mut comp := 0.0
+		mut abs_sum := 0.0
+		mut has_lower := false
+		for j := 0; j < p.n_vars; j++ {
+			dj := d[j]
+			if dj == 0.0 {
+				continue
+			}
+			aj := if use_costs {
+				sense_sign * (p.costs.at(j) or { return translate_memory_error(err) })
+			} else {
+				p.a_coeffs.at(row_base + j) or { return translate_memory_error(err) }
+			}
+			if aj == 0.0 {
+				continue
+			}
+			ma, ea := math.frexp(aj)
+			md, ed := math.frexp(dj)
+			ep := ea + ed
+			if has_ceiling && ep >= exp_ceiling {
+				continue
+			}
+			if ep < band_floor {
+				has_lower = true
+				continue
+			}
+			md_s := math.ldexp(md, ep - max_exp)
+			prod := ma * md_s
+			perr := math.fma(ma, md_s, -prod)
+			s_next := sum + prod
+			bv := s_next - sum
+			serr := (sum - (s_next - bv)) + (prod - bv)
+			sum = s_next
+			comp += serr + perr
+			abs_sum += math.abs(prod)
+		}
+		total := sum + comp
+		if total != 0.0 || !has_lower {
+			return total, abs_sum
+		}
+		has_ceiling = true
+		exp_ceiling = band_floor
+	}
+	return 0.0, 0.0
+}
+
+fn validate_lp_unbounded_ray(p &Problem, tab []f64, stride int, n_rows int, n_cols int, n_y int, basis []int, active_row []bool, var_kind []int, y_pos_col []int, y_neg_col []int, enter int, sense_sign f64, cfg LpSolverConfig) !bool {
+	// 1. Verify the current basic point x0 is genuinely feasible against the original problem.
+	mut y0 := []f64{len: n_y}
+	mut x0 := []f64{len: p.n_vars}
+	mut dy := []f64{len: n_y}
+	mut dx := []f64{len: p.n_vars}
+	defer {
+		unsafe {
+			y0.free()
+			x0.free()
+			dy.free()
+			dx.free()
+		}
+	}
+	for r := 0; r < n_rows; r++ {
+		if active_row[r] && basis[r] < n_y {
+			val := tab[r * stride + n_cols]
+			y0[basis[r]] = if val < 0.0 && val >= -cfg.feasibility_tol { 0.0 } else { val }
+		}
+	}
+	reconstruct_lp_primal(p, y0, var_kind, y_pos_col, y_neg_col, mut x0)!
+	for xj in x0 {
+		if !math.is_finite(xj) {
+			return false
+		}
+	}
+	primal_res := p.max_constraint_violation(x0)!
+	if !math.is_finite(primal_res) || primal_res > cfg.feasibility_tol {
+		return false
+	}
+
+	// 2. Extract the simplex recession ray in y-space and map back to original variables.
+	//    Allow tiny negative rounding noise on a basic variable's ray component only within
+	//    ray_tol = min(feasibility_tol, 1e-14) relative to the ray norm; clamp noise to 0.0.
+	ray_tol := math.min(cfg.feasibility_tol, 1e-14)
+	if enter < n_y {
+		dy[enter] = 1.0
+	}
+	mut max_dy := if enter < n_y { 1.0 } else { 0.0 }
+	for r := 0; r < n_rows; r++ {
+		if active_row[r] && basis[r] < n_y {
+			dval := -tab[r * stride + enter]
+			if !math.is_finite(dval) {
+				return false
+			}
+			av := math.abs(dval)
+			if av > max_dy {
+				max_dy = av
+			}
+			dy[basis[r]] = dval
+		}
+	}
+	if max_dy == 0.0 || !math.is_finite(max_dy) {
+		return false
+	}
+	for k := 0; k < n_y; k++ {
+		if dy[k] < 0.0 {
+			if -dy[k] > ray_tol * max_dy {
+				return false
+			}
+			dy[k] = 0.0
+		}
+	}
+	mut d_max := 0.0
+	for j := 0; j < p.n_vars; j++ {
+		val := match var_kind[j] {
+			0 { 0.0 }
+			1 { dy[y_pos_col[j]] }
+			2 { -dy[y_neg_col[j]] }
+			else { dy[y_pos_col[j]] - dy[y_neg_col[j]] }
+		}
+		if !math.is_finite(val) {
+			return false
+		}
+		dx[j] = val
+		av := math.abs(val)
+		if av > d_max {
+			d_max = av
+		}
+	}
+	if d_max == 0.0 || !math.is_finite(d_max) {
+		return false
+	}
+	// Power-of-two normalization preserves every mantissa bit exactly while scaling ||dx||_inf into [0.5, 1).
+	// Clamp any sub-ray_tol component violating a finite lower or upper bound to exact 0.0 before
+	// revalidating objective improvement and constraints (prevents finite-box variables from
+	// leaking small nonzero recession components into the objective).
+	_, d_exp := math.frexp(d_max)
+	mut has_nonzero_dx := false
+	for j := 0; j < p.n_vars; j++ {
+		dx[j] = math.ldexp(dx[j], -d_exp)
+		lj := p.lowers.at(j) or { return translate_memory_error(err) }
+		uj := p.uppers.at(j) or { return translate_memory_error(err) }
+		if !math.is_inf(lj, -1) && dx[j] < 0.0 {
+			if -dx[j] > ray_tol {
+				return false
+			}
+			dx[j] = 0.0
+		}
+		if !math.is_inf(uj, 1) && dx[j] > 0.0 {
+			if dx[j] > ray_tol {
+				return false
+			}
+			dx[j] = 0.0
+		}
+		if dx[j] != 0.0 {
+			has_nonzero_dx = true
+		}
+	}
+	if !has_nonzero_dx {
+		return false
+	}
+
+	// 3. Require strictly improving objective along the ray beyond floating-point noise.
+	obj_dot, obj_abs := lp_scaled_dot2(p, 0, true, sense_sign, dx)!
+	if !math.is_finite(obj_dot) || obj_dot >= 0.0 || -obj_dot <= 1e-12 * obj_abs {
+		return false
+	}
+
+	// 4. Verify all original linear constraints against the recession ray within ray_tol
+	//    relative to each row's scaled magnitude (multi-band lp_scaled_dot2 exposes hidden
+	//    lower-band violations after exact cancellation such as x - y + 2^-1001*z <= 1).
+	for i := 0; i < p.n_constraints; i++ {
+		raw_kind := p.c_kinds.at(i) or { return translate_memory_error(err) }
+		kind := decode_constraint_kind(raw_kind)!
+		dot_s, abs_s := lp_scaled_dot2(p, i * p.limits.max_vars, false, 1.0, dx)!
+		if !math.is_finite(dot_s) {
+			return false
+		}
+		match kind {
+			.eq {
+				if math.abs(dot_s) > ray_tol * abs_s {
+					return false
+				}
+			}
+			.le {
+				if dot_s > ray_tol * abs_s {
+					return false
+				}
+			}
+			.ge {
+				if -dot_s > ray_tol * abs_s {
+					return false
+				}
+			}
+			.unset {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 fn build_optimal_lp_solution(p &Problem, x []f64, iters int, dual_res f64, feasibility_tol f64) !Solution {
@@ -589,7 +878,8 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 
 	for i := 0; i < p.n_constraints; i++ {
 		base_in := i * p.limits.max_vars
-		mut rhs_adj := p.c_rhs.at(i) or { return translate_memory_error(err) }
+		mut rhs_sum := p.c_rhs.at(i) or { return translate_memory_error(err) }
+		mut rhs_comp := 0.0
 		raw_kind := p.c_kinds.at(i) or { return translate_memory_error(err) }
 		mut kind := decode_constraint_kind(raw_kind)!
 		row_out := n_con_rows * n_y
@@ -601,17 +891,22 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 			}
 			lj := p.lowers.at(j) or { return translate_memory_error(err) }
 			uj := p.uppers.at(j) or { return translate_memory_error(err) }
+			mut shift_val := 0.0
+			mut has_shift := false
 			match var_kind[j] {
 				0 {
-					rhs_adj -= aij * lj
+					shift_val = lj
+					has_shift = true
 				}
 				1 {
-					rhs_adj -= aij * lj
+					shift_val = lj
+					has_shift = true
 					row_y[row_out + y_pos_col[j]] += aij
 					any_nonzero = true
 				}
 				2 {
-					rhs_adj -= aij * uj
+					shift_val = uj
+					has_shift = true
 					row_y[row_out + y_neg_col[j]] -= aij
 					any_nonzero = true
 				}
@@ -621,13 +916,39 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 					any_nonzero = true
 				}
 			}
-			if !math.is_finite(rhs_adj) {
-				return Solution{
-					problem_id: p.id
-					stat:       .numerical_failure
-					n_vars:     p.n_vars
-					valid:      true
+			if has_shift {
+				term := -aij * shift_val
+				if !math.is_finite(term) {
+					return Solution{
+						problem_id: p.id
+						stat:       .numerical_failure
+						n_vars:     p.n_vars
+						valid:      true
+					}
 				}
+				perr := math.fma(-aij, shift_val, -term)
+				s_next := rhs_sum + term
+				if !math.is_finite(s_next) {
+					return Solution{
+						problem_id: p.id
+						stat:       .numerical_failure
+						n_vars:     p.n_vars
+						valid:      true
+					}
+				}
+				bv := s_next - rhs_sum
+				serr := (rhs_sum - (s_next - bv)) + (term - bv)
+				rhs_sum = s_next
+				rhs_comp += serr + perr
+			}
+		}
+		mut rhs_adj := rhs_sum + rhs_comp
+		if !math.is_finite(rhs_adj) {
+			return Solution{
+				problem_id: p.id
+				stat:       .numerical_failure
+				n_vars:     p.n_vars
+				valid:      true
 			}
 		}
 		if any_nonzero {
@@ -826,9 +1147,18 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 			}
 			mut enter := -1
 			for j := 0; j < n_cols; j++ {
-				if tab[obj_off + j] < -s.cfg.optimality_tol {
+				rc := tab[obj_off + j]
+				if !math.is_finite(rc) {
+					return Solution{
+						problem_id: p.id
+						stat:       .numerical_failure
+						n_vars:     p.n_vars
+						iters:      iters
+						valid:      true
+					}
+				}
+				if enter < 0 && rc < -s.cfg.optimality_tol {
 					enter = j
-					break
 				}
 			}
 			if enter < 0 {
@@ -889,8 +1219,16 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 					valid:      true
 				}
 			}
-			simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, leave,
-				enter)
+			if !simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, is_art,
+				leave, enter) {
+				return Solution{
+					problem_id: p.id
+					stat:       .numerical_failure
+					n_vars:     p.n_vars
+					iters:      iters
+					valid:      true
+				}
+			}
 			iters++
 		}
 
@@ -957,8 +1295,16 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 						valid:      true
 					}
 				}
-				simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, r,
-					piv_col)
+				if !simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, is_art,
+					r, piv_col) {
+					return Solution{
+						problem_id: p.id
+						stat:       .numerical_failure
+						n_vars:     p.n_vars
+						iters:      iters
+						valid:      true
+					}
+				}
 				iters++
 			} else {
 				rhs_val := tab[r_off + n_cols]
@@ -1065,10 +1411,23 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 					valid:      true
 				}
 			}
-			if a_re > 0.0 {
-				saw_pos_entry = true
-			}
 			if a_re <= s.cfg.pivot_tol {
+				if a_re > 0.0 {
+					mut row_max := a_re
+					r_off := r * stride
+					for j := 0; j < n_cols; j++ {
+						if is_art[j] {
+							continue
+						}
+						av := math.abs(tab[r_off + j])
+						if av > row_max {
+							row_max = av
+						}
+					}
+					if a_re > 1e-14 * row_max {
+						saw_pos_entry = true
+					}
+				}
 				continue
 			}
 			ratio := if rhs_r < 0.0 { 0.0 } else { rhs_r / a_re }
@@ -1088,21 +1447,37 @@ pub fn (s Solver) solve(ctx &bctx.Context, p &Problem) !Solution {
 			}
 		}
 		if leave < 0 {
-			// A positive leaving entry below pivot_tol or non-finite ratio does NOT prove unboundedness.
+			// A genuinely positive leaving entry below pivot_tol (above 1e-14 * row_max) or an
+			// unverified recession ray does NOT certify unboundedness; tiny <= 1e-14 rounding
+			// residues on parallel rows defer to original-constraint ray validation.
+			ray_valid := if saw_pos_entry {
+				false
+			} else {
+				validate_lp_unbounded_ray(p, tab, stride, n_rows, n_cols, n_y, basis,
+					active_row, var_kind, y_pos_col, y_neg_col, enter, sense_sign, s.cfg)!
+			}
 			return Solution{
 				problem_id: p.id
-				stat:       if saw_pos_entry {
-					SolveStatus.numerical_failure
-				} else {
+				stat:       if ray_valid {
 					SolveStatus.unbounded
+				} else {
+					SolveStatus.numerical_failure
 				}
 				n_vars:     p.n_vars
 				iters:      iters
 				valid:      true
 			}
 		}
-		simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, leave,
-			enter)
+		if !simplex_pivot(mut tab, stride, n_rows, n_cols, mut basis, active_row, is_art,
+			leave, enter) {
+			return Solution{
+				problem_id: p.id
+				stat:       .numerical_failure
+				n_vars:     p.n_vars
+				iters:      iters
+				valid:      true
+			}
+		}
 		iters++
 	}
 

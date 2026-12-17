@@ -923,6 +923,16 @@ pub fn gemm_into(a tensor.TensorView[f64], b tensor.TensorView[f64], mut dst ten
 		return errors.new_literal(err_overlap_denied, .conflict, 'dst overlaps input view in gemm_into')
 	}
 	if m == 0 || n == 0 {
+		if cfg.nan_policy == .reject {
+			if am > 0 && an > 0 {
+				a_acc := resolve_matrix_access(a, am, an)!
+				check_view_2d_finite(a, am, an, a_acc, 'non-finite entry in A')!
+			}
+			if bm > 0 && bn > 0 {
+				b_acc := resolve_matrix_access(b, bm, bn)!
+				check_view_2d_finite(b, bm, bn, b_acc, 'non-finite entry in B')!
+			}
+		}
 		return
 	}
 	mi := checked_dim_int(m)!
@@ -1140,10 +1150,10 @@ pub fn trsv_into(a tensor.TensorView[f64], b tensor.TensorView[f64], mut dst ten
 		if s == 0.0 {
 			return errors.new_literal(err_singular_matrix, .invalid_input, 'zero matrix in trsv_into')
 		}
-		thresh := cfg.pivot_tol * s
+		thresh := if cfg.pivot_tol == 0.0 { 0.0 } else { cfg.pivot_tol * s }
 		for i := i64(0); i < n; i++ {
 			d := a.at_2d(i, i) or { return translate_tensor_error(err) }
-			if math.abs(d) <= thresh {
+			if !math.is_finite(d) || d == 0.0 || math.abs(d) <= thresh {
 				return errors.new_literal(err_singular_matrix, .invalid_input, 'singular diagonal in trsv_into')
 			}
 		}

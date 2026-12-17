@@ -269,6 +269,21 @@ fn check_cont_ctx(ctx &bctx.Context, n int, iters int, evals int, dual_res f64) 
 	return false, Solution{}
 }
 
+fn lbfgs_admit_curvature(ss f64, yy f64, sy f64) (bool, f64, f64) {
+	if !math.is_finite(ss) || !math.is_finite(yy) || !math.is_finite(sy) || ss <= 0.0 || yy <= 0.0
+		|| sy <= 0.0 {
+		return false, 0.0, 0.0
+	}
+	s_norm := math.sqrt(ss)
+	y_norm := math.sqrt(yy)
+	rho := 1.0 / sy
+	gamma := sy / yy
+	if sy > 1e-14 * s_norm * y_norm && math.is_finite(rho) && math.is_finite(gamma) && gamma > 0.0 {
+		return true, rho, gamma
+	}
+	return false, 0.0, 0.0
+}
+
 fn clamp_box_val(v f64, l f64, u f64) f64 {
 	mut res := v
 	if !math.is_inf(l, -1) && res < l {
@@ -534,7 +549,7 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 					ss += s_vec[i] * s_vec[i]
 					sy += s_vec[i] * y_vec[i]
 				}
-				if sy > 1e-14 * ss && ss > 0.0 {
+				if math.is_finite(ss) && math.is_finite(sy) && sy > 1e-14 * ss && ss > 0.0 {
 					mut bb := ss / sy
 					if bb < 1e-12 {
 						bb = 1e-12
@@ -601,10 +616,6 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 			mut alpha_hi := math.inf(1)
 			mut has_armijo := false
 			mut f_best := f
-			mut gd := 0.0
-			for i := 0; i < n; i++ {
-				gd += g[i] * d[i]
-			}
 			for bt := 0; bt < 32; bt++ {
 				stopped_bt, sol_bt := check_cont_ctx(ctx, n, iters, evals, dual_res)!
 				if stopped_bt {
@@ -614,6 +625,7 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 					break
 				}
 				step_inf = 0.0
+				mut pred_dot := 0.0
 				mut trial_coords_finite := true
 				for i := 0; i < n; i++ {
 					xi := x[i] + alpha * d[i]
@@ -622,24 +634,26 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 						break
 					}
 					x_trial[i] = xi
-					ad := math.abs(xi - x[i])
+					diff := xi - x[i]
+					pred_dot += g[i] * diff
+					ad := math.abs(diff)
 					if ad > step_inf {
 						step_inf = ad
 					}
 				}
-				if !trial_coords_finite {
+				if !trial_coords_finite || !math.is_finite(pred_dot) || pred_dot > 0.0 {
 					alpha_hi = alpha
 					alpha = if alpha_lo == 0.0 {
 						alpha * cfg.backtrack_ratio
 					} else {
-						0.5 * (alpha_lo + alpha_hi)
+						alpha_lo + 0.5 * (alpha_hi - alpha_lo)
 					}
-					if !math.is_finite(alpha) || alpha < 1e-16 {
+					if !math.is_finite(alpha) || alpha <= 0.0 {
 						break
 					}
 					continue
 				}
-				if bt > 0 && step_inf <= cfg.step_tol {
+				if step_inf == 0.0 || (bt > 0 && step_inf <= cfg.step_tol) {
 					break
 				}
 				evals++
@@ -663,40 +677,72 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 						}
 					}
 				}
-				if !trial_ok || f_trial > f + cfg.armijo_c1 * alpha * gd {
+				mut armijo_ok := trial_ok && f_trial <= f + cfg.armijo_c1 * pred_dot
+				plateau_round := f_trial == f && f + cfg.armijo_c1 * pred_dot == f
+				mut scaled_pred := 0.0
+				mut scaled_trial := 0.0
+				mut used_scaled := false
+				if armijo_ok && (pred_dot == 0.0 || plateau_round) {
+					used_scaled = true
+					for i := 0; i < n; i++ {
+						du := (x_trial[i] - x[i]) / step_inf
+						scaled_pred += (g[i] / dual_res) * du
+						scaled_trial += (g_trial[i] / dual_res) * du
+					}
+					// Reject non-descent or overshoot/oscillation (equal or larger opposite slope)
+					// while allowing downhill plateau steps (scaled_trial < 0) to trigger Wolfe expansion.
+					if !math.is_finite(scaled_pred) || !math.is_finite(scaled_trial)
+						|| scaled_pred >= 0.0
+						|| (plateau_round && scaled_trial >= math.abs(scaled_pred)) {
+						armijo_ok = false
+					}
+				}
+				if !armijo_ok {
 					alpha_hi = alpha
 					alpha = if alpha_lo == 0.0 {
 						alpha * cfg.backtrack_ratio
 					} else {
-						0.5 * (alpha_lo + alpha_hi)
+						alpha_lo + 0.5 * (alpha_hi - alpha_lo)
 					}
-					if alpha < 1e-16 {
+					if !math.is_finite(alpha) || alpha <= 0.0 {
 						break
 					}
 					continue
 				}
-				// Armijo satisfied; check weak Wolfe curvature condition.
-				mut gd_trial := 0.0
-				for i := 0; i < n; i++ {
-					gd_trial += g_trial[i] * d[i]
+				// Armijo satisfied; check weak Wolfe curvature condition scaled by step (x_trial - x).
+				mut wolfe_ok := false
+				if used_scaled {
+					wolfe_ok = math.is_finite(scaled_trial) && math.is_finite(scaled_pred)
+						&& scaled_trial >= 0.9 * scaled_pred
+				} else {
+					mut trial_dot := 0.0
+					for i := 0; i < n; i++ {
+						trial_dot += g_trial[i] * (x_trial[i] - x[i])
+					}
+					wolfe_ok = math.is_finite(trial_dot) && trial_dot >= 0.9 * pred_dot
 				}
-				if gd_trial >= 0.9 * gd {
+				if wolfe_ok {
 					accepted = true
 					break
 				}
 				alpha_lo = alpha
-				has_armijo = true
-				f_best = f_trial
-				for i := 0; i < n; i++ {
-					s_vec[i] = x_trial[i]
-					y_vec[i] = g_trial[i]
+				if !plateau_round || math.abs(scaled_trial) < math.abs(scaled_pred) {
+					has_armijo = true
+					f_best = f_trial
+					for i := 0; i < n; i++ {
+						s_vec[i] = x_trial[i]
+						y_vec[i] = g_trial[i]
+					}
 				}
 				if math.is_inf(alpha_hi, 1) {
 					alpha *= 2.0
 				} else {
-					alpha = 0.5 * (alpha_lo + alpha_hi)
+					alpha = alpha_lo + 0.5 * (alpha_hi - alpha_lo)
 				}
-				if !math.is_inf(alpha_hi, 1) && (alpha_hi - alpha_lo) < 1e-15 {
+				if !math.is_finite(alpha) {
+					break
+				}
+				if !math.is_inf(alpha_hi, 1) && (alpha_hi - alpha_lo) <= 1e-15 * alpha_hi {
 					break
 				}
 			}
@@ -750,7 +796,7 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 				}
 				if !trial_coords_finite {
 					alpha *= cfg.backtrack_ratio
-					if !math.is_finite(alpha) || alpha < 1e-16 {
+					if !math.is_finite(alpha) || alpha <= 0.0 {
 						break
 					}
 					continue
@@ -784,7 +830,7 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 					break
 				}
 				alpha *= cfg.backtrack_ratio
-				if alpha < 1e-16 {
+				if alpha <= 0.0 {
 					break
 				}
 			}
@@ -832,17 +878,20 @@ pub fn minimize(ctx &bctx.Context, obj &Objective, x0 []f64, cfg ContinuousConfi
 		iters++
 		has_prev_step = true
 
-		if cfg.method == .lbfgs && sy > 1e-14 * math.sqrt(ss * yy) && yy > 0.0 {
-			off := hist_head * n
-			for i := 0; i < n; i++ {
-				s_hist[off + i] = s_vec[i]
-				y_hist[off + i] = y_vec[i]
-			}
-			rho_hist[hist_head] = 1.0 / sy
-			gamma_scale = sy / yy
-			hist_head = (hist_head + 1) % hist_cap
-			if hist_count < hist_cap {
-				hist_count++
+		if cfg.method == .lbfgs {
+			admit, rho, gamma := lbfgs_admit_curvature(ss, yy, sy)
+			if admit {
+				off := hist_head * n
+				for i := 0; i < n; i++ {
+					s_hist[off + i] = s_vec[i]
+					y_hist[off + i] = y_vec[i]
+				}
+				rho_hist[hist_head] = rho
+				gamma_scale = gamma
+				hist_head = (hist_head + 1) % hist_cap
+				if hist_count < hist_cap {
+					hist_count++
+				}
 			}
 		}
 

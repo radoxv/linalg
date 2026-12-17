@@ -31,8 +31,8 @@ pub fn lu(a tensor.TensorView[f64], cfg FactorConfig) !LuFactor {
 	nn := checked_mul_dim(n, n)!
 	norm_inf := matrix_norm(a, .linf, cfg.nan_policy)!
 	norm_l1 := matrix_norm(a, .l1, cfg.nan_policy)!
-	if norm_inf == 0.0 {
-		return errors.new_literal(err_singular_matrix, .invalid_input, 'zero matrix is singular in lu')
+	if norm_inf == 0.0 || math.is_nan(norm_inf) {
+		return errors.new_literal(err_singular_matrix, .invalid_input, 'zero or non-finite matrix is singular in lu')
 	}
 	mut res := LuFactor{
 		n:       n
@@ -57,7 +57,7 @@ pub fn lu(a tensor.TensorView[f64], cfg FactorConfig) !LuFactor {
 			res.lu_data.set(row_off + j, val) or { return translate_memory_error(err) }
 		}
 	}
-	thresh := cfg.pivot_tol * norm_inf
+	thresh := if cfg.pivot_tol == 0.0 { 0.0 } else { cfg.pivot_tol * norm_inf }
 	for k in 0 .. n {
 		mut piv := k
 		mut max_val := math.abs(res.lu_data.at(k * n + k) or { return translate_memory_error(err) })
@@ -74,7 +74,7 @@ pub fn lu(a tensor.TensorView[f64], cfg FactorConfig) !LuFactor {
 			}
 			return errors.new_literal(err_singular_matrix, .invalid_input, 'non-finite pivot in lu')
 		}
-		if max_val <= thresh {
+		if max_val == 0.0 || max_val <= thresh {
 			return errors.new_literal(err_singular_matrix, .invalid_input, 'singular matrix in lu')
 		}
 		if piv != k {
@@ -525,6 +525,9 @@ pub fn qr(a tensor.TensorView[f64], cfg FactorConfig) !QrFactor {
 			}
 			t := tau * dot_vj
 			akj := (res.qr_data.at(k * n + j) or { return translate_memory_error(err) }) - t
+			if cfg.nan_policy == .reject && !math.is_finite(akj) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite QR update')
+			}
 			res.qr_data.set(k * n + j, akj) or { return translate_memory_error(err) }
 			for i in (k + 1) .. m {
 				vi := res.qr_data.at(i * n + k) or { return translate_memory_error(err) }
@@ -541,7 +544,7 @@ pub fn qr(a tensor.TensorView[f64], cfg FactorConfig) !QrFactor {
 	mut dmin := math.abs(res.qr_data.at(0) or { return translate_memory_error(err) })
 	mut dmax := dmin
 	mut rank := 0
-	thresh := cfg.pivot_tol * norm_inf
+	thresh := if cfg.pivot_tol == 0.0 { 0.0 } else { cfg.pivot_tol * norm_inf }
 	for i in 0 .. n {
 		d := math.abs(res.qr_data.at(i * n + i) or { return translate_memory_error(err) })
 		if cfg.nan_policy == .reject && !math.is_finite(d) {
@@ -553,7 +556,7 @@ pub fn qr(a tensor.TensorView[f64], cfg FactorConfig) !QrFactor {
 		if d > dmax {
 			dmax = d
 		}
-		if norm_inf > 0.0 && d > thresh {
+		if norm_inf > 0.0 && math.is_finite(d) && d > thresh {
 			rank++
 		}
 	}
@@ -1067,7 +1070,11 @@ fn chol_syrk_4x4_approx(b int, pa &f64, pb &f64, c_ptr voidptr, ldc int) {
 
 fn chol_unblocked_panel(l_ptr voidptr, diag_orig_ptr &f64, n int, jb int, b int, piv_thresh f64, norm_inf f64, cfg FactorConfig) ! {
 	is_strict := cfg.fp_mode == .strict
-	recheck_band := piv_thresh + 1e-12 * norm_inf
+	recheck_band := if math.is_finite(norm_inf) {
+		piv_thresh + 1e-12 * norm_inf
+	} else {
+		math.inf(1)
+	}
 	unsafe {
 		mut lp := &f64(l_ptr)
 		for i := 0; i < b; i++ {
@@ -1121,7 +1128,7 @@ fn chol_unblocked_panel(l_ptr voidptr, diag_orig_ptr &f64, n int, jb int, b int,
 				}
 				return errors.new_literal(err_not_positive_definite, .invalid_input, 'non-finite diagonal in cholesky')
 			}
-			if d <= piv_thresh {
+			if d <= 0.0 || d <= piv_thresh {
 				return errors.new_literal(err_not_positive_definite, .invalid_input, 'matrix is not positive definite')
 			}
 			lp[ri + i] = math.sqrt(d)
@@ -1272,6 +1279,102 @@ fn chol_syrk_trailing(l_ptr voidptr, pack_ptr voidptr, n int, jb int, b int, is_
 	}
 }
 
+@[inline]
+fn chol_sym_average(a f64, b f64) f64 {
+	if a == b {
+		return a
+	}
+	sum := a + b
+	if math.is_finite(sum) {
+		return 0.5 * sum
+	}
+	return 0.5 * a + 0.5 * b
+}
+
+fn scaled_linf_norm(a tensor.TensorView[f64], acc MatrixAccess, n int) !(f64, f64) {
+	mut scale := 0.0
+	if acc.direct {
+		rs := acc.row_stride
+		cs := acc.col_stride
+		unsafe {
+			for i := 0; i < n; i++ {
+				for j := 0; j < n; j++ {
+					av := math.abs(acc.ptr[i * rs + j * cs])
+					if av > scale || math.is_nan(av) {
+						scale = av
+					}
+				}
+			}
+			if scale == 0.0 || !math.is_finite(scale) {
+				return scale, 0.0
+			}
+			mut max_row := 0.0
+			for i := 0; i < n; i++ {
+				mut row_sum := 0.0
+				for j := 0; j < n; j++ {
+					row_sum += math.abs(acc.ptr[i * rs + j * cs]) / scale
+				}
+				if row_sum > max_row {
+					max_row = row_sum
+				}
+			}
+			return scale, max_row
+		}
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			val := a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }
+			av := math.abs(val)
+			if av > scale || math.is_nan(av) {
+				scale = av
+			}
+		}
+	}
+	if scale == 0.0 || !math.is_finite(scale) {
+		return scale, 0.0
+	}
+	mut max_row := 0.0
+	for i := 0; i < n; i++ {
+		mut row_sum := 0.0
+		for j := 0; j < n; j++ {
+			val := a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }
+			row_sum += math.abs(val) / scale
+		}
+		if row_sum > max_row {
+			max_row = row_sum
+		}
+	}
+	return scale, max_row
+}
+
+@[inline]
+fn chol_pair_asymmetric(aij f64, aji f64, sym_tol f64, norm_inf f64, has_scaled bool, scale f64, max_row_scaled f64) bool {
+	if !math.is_finite(aij) || !math.is_finite(aji) {
+		return true
+	}
+	if aij == aji {
+		return false
+	}
+	if sym_tol == 0.0 {
+		return true
+	}
+	diff := math.abs(aij - aji)
+	if !has_scaled {
+		sym_thresh := sym_tol * norm_inf
+		if math.is_finite(sym_thresh) && math.is_finite(diff) {
+			return diff > sym_thresh
+		}
+		if math.is_finite(diff) {
+			return (diff / norm_inf) > sym_tol
+		}
+		return math.abs((aij / norm_inf) - (aji / norm_inf)) > sym_tol
+	}
+	if math.is_finite(diff) {
+		return (diff / scale) > sym_tol * max_row_scaled
+	}
+	return math.abs((aij / scale) - (aji / scale)) > sym_tol * max_row_scaled
+}
+
 // cholesky computes the lower-triangular L * L^T factorization of a symmetric
 // positive-definite square 2D CPU view a, using unblocked factorization for small
 // matrices (n < 32) and right-looking blocked Cholesky with TRSM + packed SYRK
@@ -1288,11 +1391,22 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 	nn := checked_mul_dim(n, n)!
 	norm_inf := matrix_norm(a, .linf, cfg.nan_policy)!
 	norm_l1 := matrix_norm(a, .l1, cfg.nan_policy)!
-	if norm_inf == 0.0 {
-		return errors.new_literal(err_not_positive_definite, .invalid_input, 'zero matrix is not positive definite')
+	if norm_inf == 0.0 || math.is_nan(norm_inf) {
+		return errors.new_literal(err_not_positive_definite, .invalid_input, 'zero or non-finite matrix is not positive definite')
 	}
 	a_acc := resolve_matrix_access(a, m, n64)!
-	sym_thresh := cfg.symmetry_tol * norm_inf
+	mut has_scaled := false
+	mut sym_scale := 0.0
+	mut sym_row_scaled := 0.0
+	if cfg.symmetry_tol > 0.0 && !math.is_finite(norm_inf) {
+		scale, max_row_scaled := scaled_linf_norm(a, a_acc, n)!
+		if !math.is_finite(scale) || scale == 0.0 {
+			return errors.new_literal(err_not_positive_definite, .invalid_input, 'non-finite matrix in cholesky')
+		}
+		has_scaled = true
+		sym_scale = scale
+		sym_row_scaled = max_row_scaled
+	}
 	mut res := CholeskyFactor{
 		n:       n
 		l_data:  memory.buffer[f64](nn) or { return translate_memory_error(err) }
@@ -1318,10 +1432,11 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 				for j := 0; j < i; j++ {
 					aij := a_acc.ptr[i * rs + j * cs]
 					aji := a_acc.ptr[j * rs + i * cs]
-					if math.abs(aij - aji) > sym_thresh {
-						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric matrix in cholesky')
+					if chol_pair_asymmetric(aij, aji, cfg.symmetry_tol, norm_inf, has_scaled,
+						sym_scale, sym_row_scaled) {
+						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric or non-finite matrix in cholesky')
 					}
-					lp[row_off + j] = 0.5 * (aij + aji)
+					lp[row_off + j] = chol_sym_average(aij, aji)
 				}
 				lp[row_off + i] = a_acc.ptr[i * rs + i * cs]
 				for j := i + 1; j < n; j++ {
@@ -1337,10 +1452,11 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 				for j := 0; j < i; j++ {
 					aij := a.at_2d(i64(i), i64(j)) or { return translate_tensor_error(err) }
 					aji := a.at_2d(i64(j), i64(i)) or { return translate_tensor_error(err) }
-					if math.abs(aij - aji) > sym_thresh {
-						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric matrix in cholesky')
+					if chol_pair_asymmetric(aij, aji, cfg.symmetry_tol, norm_inf, has_scaled,
+						sym_scale, sym_row_scaled) {
+						return errors.new_literal(err_not_positive_definite, .invalid_input, 'asymmetric or non-finite matrix in cholesky')
 					}
-					lp[row_off + j] = 0.5 * (aij + aji)
+					lp[row_off + j] = chol_sym_average(aij, aji)
 				}
 				lp[row_off + i] = a.at_2d(i64(i), i64(i)) or { return translate_tensor_error(err) }
 				for j := i + 1; j < n; j++ {
@@ -1349,7 +1465,7 @@ pub fn cholesky(a tensor.TensorView[f64], cfg FactorConfig) !CholeskyFactor {
 			}
 		}
 	}
-	piv_thresh := cfg.pivot_tol * norm_inf
+	piv_thresh := if cfg.pivot_tol == 0.0 { 0.0 } else { cfg.pivot_tol * norm_inf }
 	if n < chol_block_size {
 		chol_unblocked_panel(l_ptr, unsafe { nil }, n, 0, n, piv_thresh, norm_inf, cfg)!
 	} else {

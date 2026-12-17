@@ -407,11 +407,7 @@ pub fn (mut t Tape) pow(a Var, b Var) !Var {
 	}
 	v := math.pow(na.val, nb.val)
 	ln_a := math.log(na.val)
-	dlhs := if math.is_finite(v) && v != 0.0 {
-		nb.val * (v / na.val)
-	} else {
-		nb.val * math.pow(na.val, nb.val - 1.0)
-	}
+	dlhs := pow_base_deriv(na.val, nb.val, v)
 	return t.push_node(TapeNode{
 		val:   v
 		lhs:   a.idx
@@ -567,11 +563,7 @@ pub fn (mut t Tape) pow_const(a Var, p f64) !Var {
 	v := math.pow(na.val, p)
 	mut dv := 0.0
 	if na.val != 0.0 {
-		if math.is_finite(v) && v != 0.0 {
-			dv = p * (v / na.val)
-		} else {
-			dv = p * math.pow(na.val, p - 1.0)
-		}
+		dv = pow_base_deriv(na.val, p, v)
 	}
 	return t.push_node(TapeNode{
 		val:   v

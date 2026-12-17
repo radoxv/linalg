@@ -993,3 +993,260 @@ fn test_cholesky_blocked_boundaries_symmetry_and_non_spd() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_hardening_propagate_zero_tol_inf_norm_and_empty_gemm_nan() ! {
+	cfg_zero_prop := new_factor_config(.strict, .propagate, 0.0, 0.0)!
+
+	// 1. LU must reject singular all-finite matrix whose ||A||_inf overflows to +Inf when pivot_tol == 0.0.
+	lu_sing_data := [1e308, 1e308, 0.0, 0.0]
+	defer {
+		unsafe { lu_sing_data.free() }
+	}
+	mut lu_sing := new_matrix(2, 2, lu_sing_data, .row_major)!
+	defer {
+		lu_sing.destroy()
+	}
+	if mut f_lu := lu(lu_sing.as_view()!, cfg_zero_prop) {
+		f_lu.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_singular_matrix
+		errors.destroy_error(err)
+	}
+
+	// 2. Cholesky must reject indefinite and asymmetric all-finite matrices when ||A||_inf == +Inf and tol == 0.0.
+	chol_indef_data := [1e308, 0.5e308, 0.5e308, 0.5e308, 1e308, 0.5e308, 0.5e308, 0.5e308, -1.0]
+	defer {
+		unsafe { chol_indef_data.free() }
+	}
+	mut chol_indef := new_matrix(3, 3, chol_indef_data, .row_major)!
+	defer {
+		chol_indef.destroy()
+	}
+	if mut f_ci := cholesky(chol_indef.as_view()!, cfg_zero_prop) {
+		f_ci.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	chol_asym_data := [1e308, 1e308, 0.0, 1e308]
+	defer {
+		unsafe { chol_asym_data.free() }
+	}
+	mut chol_asym := new_matrix(2, 2, chol_asym_data, .row_major)!
+	defer {
+		chol_asym.destroy()
+	}
+	if mut f_ca := cholesky(chol_asym.as_view()!, cfg_zero_prop) {
+		f_ca.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+	// Positive symmetry_tol under .propagate with norm_inf == +Inf must still reject asymmetric matrices,
+	// accept exact huge SPD matrices even when sym_tol * norm_inf overflows, and reject asymmetric
+	// matrices whose finite norm_inf yields overflowing sym_tol * norm_inf and |aij - aji|.
+	cfg_pos_sym_prop := new_factor_config(.strict, .propagate, 0.0, 1e-12)!
+	if mut f_ca2 := cholesky(chol_asym.as_view()!, cfg_pos_sym_prop) {
+		f_ca2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+	chol_huge_spd_data := [1.5e308, 5e307, 5e307, 1.5e308]
+	defer {
+		unsafe { chol_huge_spd_data.free() }
+	}
+	mut chol_huge_spd := new_matrix(2, 2, chol_huge_spd_data, .row_major)!
+	defer {
+		chol_huge_spd.destroy()
+	}
+	cfg_large_sym_prop := new_factor_config(.strict, .propagate, 0.0, 0.9)!
+	mut f_hspd := cholesky(chol_huge_spd.as_view()!, cfg_large_sym_prop)!
+	f_hspd.destroy()
+
+	chol_ovf_asym_data := [1e307, 1.5e308, -1.5e308, 1e307]
+	defer {
+		unsafe { chol_ovf_asym_data.free() }
+	}
+	mut chol_ovf_asym := new_matrix(2, 2, chol_ovf_asym_data, .row_major)!
+	defer {
+		chol_ovf_asym.destroy()
+	}
+	cfg_sym_12 := new_factor_config(.strict, .reject, 1e-12, 1.2)!
+	if mut f_oa := cholesky(chol_ovf_asym.as_view()!, cfg_sym_12) {
+		f_oa.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+	// Tiny relative asymmetry at 1.5e308 scale must not be concealed by dividing operands before subtracting.
+	chol_tight_asym_data := [1.5e308, 8.000000000000001e307, 8.000000000000002e307, 1.5e308]
+	defer {
+		unsafe { chol_tight_asym_data.free() }
+	}
+	mut chol_tight_asym := new_matrix(2, 2, chol_tight_asym_data, .row_major)!
+	defer {
+		chol_tight_asym.destroy()
+	}
+	cfg_tight_sym := new_factor_config(.strict, .propagate, 0.0, 1e-18)!
+	if mut f_ta := cholesky(chol_tight_asym.as_view()!, cfg_tight_sym) {
+		f_ta.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+	// Singular subnormal matrix [[2^-1074, 2^-1074], [2^-1074, 2^-1074]] must stay singular (never halved to 0).
+	sub_min := math.ldexp(1.0, -1074)
+	sub_sing_data := [sub_min, sub_min, sub_min, sub_min]
+	defer {
+		unsafe { sub_sing_data.free() }
+	}
+	mut sub_sing := new_matrix(2, 2, sub_sing_data, .row_major)!
+	defer {
+		sub_sing.destroy()
+	}
+	if mut f_sub := cholesky(sub_sing.as_view()!, strict_factor_config()) {
+		f_sub.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_positive_definite
+		errors.destroy_error(err)
+	}
+
+	// 3. TRSV must reject singular zero diagonal when ||T||_inf overflows to +Inf and pivot_tol == 0.0,
+	//    and must retain finite row-norm lower bound when another row contains NaN under .propagate.
+	b_data := [1.0, 1.0]
+	dst_data := [7.0, 7.0]
+	defer {
+		unsafe {
+			b_data.free()
+			dst_data.free()
+		}
+	}
+	mut bv := new_vector(b_data)!
+	defer {
+		bv.destroy()
+	}
+	mut dv := new_vector(dst_data)!
+	defer {
+		dv.destroy()
+	}
+	mut dv_mv := dv.as_mut_view()!
+	if _ := trsv_into(lu_sing.as_view()!, bv.as_view()!, mut dv_mv, .upper, .non_unit,
+		.no_trans, cfg_zero_prop)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_singular_matrix
+		errors.destroy_error(err)
+	}
+	assert dv.at_1d(0)! == 7.0 && dv.at_1d(1)! == 7.0
+
+	trsv_nan_data := [1e-300, math.nan(), 0.0, 1.0]
+	defer {
+		unsafe { trsv_nan_data.free() }
+	}
+	mut trsv_nan := new_matrix(2, 2, trsv_nan_data, .row_major)!
+	defer {
+		trsv_nan.destroy()
+	}
+	cfg_piv_prop := new_factor_config(.strict, .propagate, 1e-12, 1e-12)!
+	if _ := trsv_into(trsv_nan.as_view()!, bv.as_view()!, mut dv_mv, .upper, .non_unit,
+		.no_trans, cfg_piv_prop)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_singular_matrix
+		errors.destroy_error(err)
+	}
+	assert dv.at_1d(0)! == 7.0 && dv.at_1d(1)! == 7.0
+
+	// 4. QR must preserve finite full rank when ||A||_inf overflows to +Inf under .propagate with pivot_tol == 0.0,
+	//    but must NOT count non-finite (+Inf) R diagonals toward rank or permit least-squares solve.
+	qr_full_data := [1e308, 1e308, 1e308, -1e308]
+	defer {
+		unsafe { qr_full_data.free() }
+	}
+	mut qr_full := new_matrix(2, 2, qr_full_data, .row_major)!
+	defer {
+		qr_full.destroy()
+	}
+	mut qf := qr(qr_full.as_view()!, cfg_zero_prop)!
+	defer {
+		qf.destroy()
+	}
+	assert qf.rank() == 2
+
+	qr_inf_col_data := [1e308, 1e308, 1e308, 1e308]
+	defer {
+		unsafe { qr_inf_col_data.free() }
+	}
+	mut qr_inf_col := new_matrix(4, 1, qr_inf_col_data, .row_major)!
+	defer {
+		qr_inf_col.destroy()
+	}
+	mut qf_inf := qr(qr_inf_col.as_view()!, cfg_zero_prop)!
+	defer {
+		qf_inf.destroy()
+	}
+	assert qf_inf.rank() == 0 && !qf_inf.is_full_rank()
+	mut b4 := new_vector(qr_inf_col_data)!
+	defer {
+		b4.destroy()
+	}
+	if mut x_bad := qf_inf.solve_least_squares(b4.as_view()!) {
+		x_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_rank_deficient
+		errors.destroy_error(err)
+	}
+
+	// 5. gemm_into under .reject must still validate non-empty A or B when m == 0 or n == 0.
+	nan_mat_data := [1.0, math.nan(), 3.0, 4.0]
+	defer {
+		unsafe { nan_mat_data.free() }
+	}
+	mut nan_mat := new_matrix(2, 2, nan_mat_data, .row_major)!
+	defer {
+		nan_mat.destroy()
+	}
+	mut a02 := new_matrix_zeros(0, 2, .row_major)!
+	defer {
+		a02.destroy()
+	}
+	mut dst02 := new_matrix_zeros(0, 2, .row_major)!
+	defer {
+		dst02.destroy()
+	}
+	mut dst02_mv := dst02.as_mut_view()!
+	gcfg := strict_gemm_config(4)!
+	if _ := gemm_into(a02.as_view()!, nan_mat.as_view()!, mut dst02_mv, gcfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	mut b20 := new_matrix_zeros(2, 0, .row_major)!
+	defer {
+		b20.destroy()
+	}
+	mut dst20 := new_matrix_zeros(2, 0, .row_major)!
+	defer {
+		dst20.destroy()
+	}
+	mut dst20_mv := dst20.as_mut_view()!
+	if _ := gemm_into(nan_mat.as_view()!, b20.as_view()!, mut dst20_mv, gcfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+}

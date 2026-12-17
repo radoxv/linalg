@@ -4,6 +4,51 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+- `linalg` (`blas.v`, `factor.v`): Guard `0.0 * +Inf = NaN` thresholds in `lu`,
+  `cholesky`, `qr`, and `trsv_into` under `NanPolicy.propagate` when `||A||_inf`
+  overflows to `+Inf` or is `NaN`, compare Cholesky off-diagonal asymmetry in
+  normalized form whenever `norm_inf`, `symmetry_tol * norm_inf`, or
+  `|aij - aji|` overflows, preserve exact subnormal and huge off-diagonal
+  symmetry averages in Cholesky, require finite `R` diagonals when counting QR
+  rank, check QR pivot-row update finiteness under `.reject`, reject non-finite
+  diagonals in `trsv_into` while retaining finite row-norm lower bounds, and
+  enforce `.reject` finiteness checks on non-empty operands in `gemm_into` when
+  `m == 0 || n == 0`.
+- `linalg.signal` (`signal/resampler.v`, `signal/filter.v`): Replace
+  `Resampler.max_output_len` remainder/borrow arithmetic with overflow-free
+  64-bit binary long division so `base == max_u64` fails closed with
+  `err_overflow` instead of wrapping to `0` and large downsampling ratios
+  (e.g. `up = 3, down = max_int`) never spuriously overflow intermediate
+  `rem * up`; scale `FftFirFilter` taps and blocks via per-sample `math.ldexp`
+  rather than `math.ldexp(1.0, -e)` so IEEE-754 subnormals (`e <= -1024`) never
+  overflow scaling factors to `+Inf`/`NaN`, and fall back to exact causal direct
+  convolution when FFT output rescaling overflows to non-finite values while
+  preserving `.reject` error atomicity (within documented block-norm-relative
+  FFT tolerance for finite outputs).
+- `linalg.optimize` (`optimize/lp.v`, `optimize/continuous.v`): Use compensated
+  TwoProd+TwoSum accumulation (including `-rhs`) in
+  `Problem.max_constraint_violation` (returning `NaN` on any `lhs` product/sum
+  overflow so neither `NaN` nor `±Inf` partial sums can be masked as `0.0`) and
+  fixed/shifted `rhs_adj`, validate Phase I reduced-cost finiteness, divide
+  non-zero pivot-row entries directly in `simplex_pivot` with non-artificial
+  subnormal/underflow/overflow rejection, and validate proposed unboundedness
+  recession rays against original bounds and constraints within
+  `min(feasibility_tol, 1e-14)` (clamping bounded-variable ray noise to `0.0`)
+  via multi-band exponent-scaled compensated dot products (`lp_scaled_dot2`,
+  `validate_lp_unbounded_ray`); evaluate L-BFGS Armijo/Wolfe directional
+  derivatives on `(x_trial - x)` with scaled-slope overshoot/plateau handling
+  when `pred_dot == 0.0` or `f_trial == f && f + c1 * pred_dot == f`, use
+  relative Wolfe bracket width `(alpha_hi - alpha_lo) <= 1e-15 * alpha_hi`,
+  remove hardcoded `alpha < 1e-16` line-search cutoffs, and guard L-BFGS
+  `rho_hist`/`gamma_scale` curvature updates via `lbfgs_admit_curvature`.
+- `linalg.autodiff` (`autodiff/dual.v`, `autodiff/tape.v`): Handle `p == 0.0`,
+  restrict the `v / x` shortcut in `pow_base_deriv` to normal `|v|` and normal
+  `|v / x|` with `(p * v) / x` fallback, preserve exact integer-exponent parity
+  sign independently of `p - 1.0` rounding for `|p| >= 2^53`, evaluate log-space
+  magnitudes whenever `|x|^(p - 1)` falls below `smallest_normal_f64`, and skip
+  inactive zero-tangent terms in `Dual.pow` / `Dual.pow_const` (forward mode;
+  use `Tape.pow_const` for constant exponents on reverse-mode tapes).
+
 ## 0.2.1
 
 - `linalg` (`blas.v`): Replace scalar `gemm_into` inner loop with L1/L2 cache-tiled
