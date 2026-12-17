@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/linalg` are documented in this file.
 
-## [Unreleased]
-
+## 0.2.2
 - `linalg` (`blas.v`, `factor.v`): Guard `0.0 * +Inf = NaN` thresholds in `lu`,
   `cholesky`, `qr`, and `trsv_into` under `NanPolicy.propagate` when `||A||_inf`
   overflows to `+Inf` or is `NaN`, compare Cholesky off-diagonal asymmetry in
