@@ -331,11 +331,9 @@ pub fn new_fft_fir_filter(cfg FftFirConfig) !FftFirFilter {
 				max_tap = at
 			}
 		}
-		mut tap_down := 1.0
 		if max_tap > fft_fir_scale_hi || (max_tap > 0.0 && max_tap < fft_fir_scale_lo) {
 			_, exp_t := math.frexp(max_tap)
 			f.tap_scale_exp = exp_t
-			tap_down = math.ldexp(1.0, -exp_t)
 		}
 		// Because n_taps > 1 and fft_n >= n_taps is a power of two, fft_n >= 2 and
 		// half = fft_n / 2 is a power of two, so both FftPlans execute in-place radix-2 in scratch_a.
@@ -369,8 +367,18 @@ pub fn new_fft_fir_filter(cfg FftFirConfig) !FftFirFilter {
 				rtw_p[k] = complex(math.cos(ang), math.sin(ang))
 			}
 			for m := 0; m < half; m++ {
-				re := if 2 * m < n_taps { cfg.taps[2 * m] * tap_down } else { 0.0 }
-				im := if 2 * m + 1 < n_taps { cfg.taps[2 * m + 1] * tap_down } else { 0.0 }
+				re_raw := if 2 * m < n_taps { cfg.taps[2 * m] } else { 0.0 }
+				im_raw := if 2 * m + 1 < n_taps { cfg.taps[2 * m + 1] } else { 0.0 }
+				re := if f.tap_scale_exp == 0 {
+					re_raw
+				} else {
+					math.ldexp(re_raw, -f.tap_scale_exp)
+				}
+				im := if f.tap_scale_exp == 0 {
+					im_raw
+				} else {
+					math.ldexp(im_raw, -f.tap_scale_exp)
+				}
 				sa_p[m] = complex(re, im)
 			}
 		}
@@ -444,8 +452,8 @@ pub fn (f &FftFirFilter) group_delay_samples() f64 {
 }
 
 // fft_fir_direct_block evaluates exact causal direct convolution over tb[0 .. ov + chunk]
-// (used when a block contains non-finite samples under .propagate so future NaN/Inf samples
-// never bleed backwards into earlier causal outputs).
+// (used when a block contains non-finite samples under .propagate or when extreme mixed
+// magnitudes cause FFT rescaling to overflow while causal direct convolution may stay finite).
 fn (mut f FftFirFilter) fft_fir_direct_block(tb &f64, ov int, chunk int, out_ptr voidptr) ! {
 	taps_v := f.taps_buf.as_view() or { return translate_memory_error(err) }
 	unsafe {
@@ -456,6 +464,9 @@ fn (mut f FftFirFilter) fft_fir_direct_block(tb &f64, ov int, chunk int, out_ptr
 			mut acc := 0.0
 			for k := 0; k < f.n_taps; k++ {
 				acc += taps[k] * tb[base - k]
+			}
+			if f.nan_pol == .reject && !math.is_finite(acc) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR output')
 			}
 			out[i] = acc
 		}
@@ -560,11 +571,9 @@ fn (mut f FftFirFilter) fft_fir_process_block(in_ptr &f64, chunk int, out_ptr vo
 		}
 	}
 	mut in_exp := 0
-	mut in_down := 1.0
 	if max_abs > fft_fir_scale_hi || max_abs < fft_fir_scale_lo {
 		_, e := math.frexp(max_abs)
 		in_exp = e
-		in_down = math.ldexp(1.0, -e)
 	}
 	total_exp := in_exp + f.tap_scale_exp
 	unsafe {
@@ -576,7 +585,8 @@ fn (mut f FftFirFilter) fft_fir_process_block(in_ptr &f64, chunk int, out_ptr vo
 			}
 		} else {
 			for m := 0; m < half; m++ {
-				fwd_sa[m] = complex(tb[2 * m] * in_down, tb[2 * m + 1] * in_down)
+				fwd_sa[m] = complex(math.ldexp(tb[2 * m], -in_exp), math.ldexp(tb[2 * m + 1],
+					-in_exp))
 			}
 		}
 	}
@@ -628,34 +638,40 @@ fn (mut f FftFirFilter) fft_fir_process_block(in_ptr &f64, chunk int, out_ptr vo
 		}
 	}
 	f.inv_plan.execute_scratch_a(false)!
+	mut has_out_nonfinite := false
 	unsafe {
 		inv_sa := &Complex(inv_mv.raw_mut_ptr())
 		mut out := &f64(out_ptr)
-		if f.nan_pol == .reject {
-			for i := 0; i < chunk; i++ {
-				idx := ov + i
-				m := idx >> 1
-				raw := if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
-				val := if total_exp == 0 { raw } else { math.ldexp(raw, total_exp) }
-				if !math.is_finite(val) {
-					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite FFT FIR output')
-				}
-			}
-		}
 		if total_exp == 0 {
 			for i := 0; i < chunk; i++ {
 				idx := ov + i
 				m := idx >> 1
-				out[i] = if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
+				val := if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
+				if !math.is_finite(val) {
+					has_out_nonfinite = true
+					break
+				}
+				out[i] = val
 			}
 		} else {
 			for i := 0; i < chunk; i++ {
 				idx := ov + i
 				m := idx >> 1
 				raw := if (idx & 1) == 0 { inv_sa[m].re } else { inv_sa[m].im }
-				out[i] = math.ldexp(raw, total_exp)
+				val := math.ldexp(raw, total_exp)
+				if !math.is_finite(val) {
+					has_out_nonfinite = true
+					break
+				}
+				out[i] = val
 			}
 		}
+	}
+	if has_out_nonfinite {
+		f.fft_fir_direct_block(unsafe { &f64(tb_mv.raw_mut_ptr()) }, ov, chunk, out_ptr)!
+		return
+	}
+	unsafe {
 		tb := &f64(tb_mv.raw_mut_ptr())
 		mut ov_mv := f.overlap.as_mut_view() or { return translate_memory_error(err) }
 		mut ov_p := &f64(ov_mv.raw_mut_ptr())

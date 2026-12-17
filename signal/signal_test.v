@@ -1760,3 +1760,179 @@ fn test_fft_fir_config_zero_value_aliasing_flush_and_atomicity() ! {
 		assert math.is_finite(after_fft[i]) && math.abs(after_fft[i] - after_dir[i]) <= 1e-12
 	}
 }
+
+fn test_hardening_resampler_max_output_len_overflow_and_exact_large_ratio() ! {
+	// 1. base == max_u64 (3 * 6148914691236517205 == 2^64 - 1) must fail with err_overflow,
+	//    never wrap base + 1 to 0 and return 0.
+	mut r_up3 := new_resampler(ResamplerConfig{
+		in_rate_hz:     1000.0
+		up:             3
+		down:           1
+		taps_per_phase: 4
+		window_kind:    .rectangular
+		nan_policy:     .reject
+	})!
+	defer {
+		r_up3.destroy()
+	}
+	if _ := r_up3.max_output_len(6148914691236517205) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 2. Large downsampling ratio (up=3, down=max_int) with input_len=max_int-1 produces exactly
+	//    3 outputs without spuriously overflowing intermediate rem * up.
+	mut r_down_max := new_resampler(ResamplerConfig{
+		in_rate_hz:     1e19
+		up:             3
+		down:           max_int
+		taps_per_phase: 4
+		window_kind:    .rectangular
+		nan_policy:     .reject
+	})!
+	defer {
+		r_down_max.destroy()
+	}
+	assert r_down_max.max_output_len(max_int - 1)! == 3
+}
+
+fn test_hardening_fft_fir_subnormal_taps_and_inputs() ! {
+	// 1. Subnormal taps (< 2^-1023, where frexp exp <= -1024) must construct and match FirFilter.
+	sub_taps := [1e-310, 1e-310]
+	defer {
+		unsafe { sub_taps.free() }
+	}
+	mut f_sub_taps := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           sub_taps
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_sub_taps.destroy()
+	}
+	mut d_sub_taps := new_fir_filter(FirConfig{
+		sample_rate_hz: 1000.0
+		taps:           sub_taps
+		nan_policy:     .reject
+	})!
+	defer {
+		d_sub_taps.destroy()
+	}
+	x_norm := [1.0, 2.0, 0.0, 3.0]
+	defer {
+		unsafe { x_norm.free() }
+	}
+	mut y_fft := []f64{len: 4}
+	mut y_dir := []f64{len: 4}
+	defer {
+		unsafe {
+			y_fft.free()
+			y_dir.free()
+		}
+	}
+	f_sub_taps.process_into(x_norm, mut y_fft, .forbid_overlap)!
+	d_sub_taps.process_into(x_norm, mut y_dir, .forbid_overlap)!
+	for i := 0; i < 4; i++ {
+		assert math.is_finite(y_fft[i]) && math.abs(y_fft[i] - y_dir[i]) <= 1e-319
+	}
+
+	// 2. Normal taps with subnormal input samples must succeed under both .reject and .propagate.
+	norm_taps := [0.5, 0.5]
+	defer {
+		unsafe { norm_taps.free() }
+	}
+	x_sub := [1e-310, 0.0, 2e-310, 0.0]
+	defer {
+		unsafe { x_sub.free() }
+	}
+	policies := [kernels.NanPolicy.reject, kernels.NanPolicy.propagate]!
+	for pol in policies {
+		mut f_sub_in := new_fft_fir_filter(FftFirConfig{
+			sample_rate_hz: 1000.0
+			taps:           norm_taps
+			fft_size:       4
+			nan_policy:     pol
+		})!
+		defer {
+			f_sub_in.destroy()
+		}
+		mut d_sub_in := new_fir_filter(FirConfig{
+			sample_rate_hz: 1000.0
+			taps:           norm_taps
+			nan_policy:     pol
+		})!
+		defer {
+			d_sub_in.destroy()
+		}
+		mut out_fft := []f64{len: 4}
+		mut out_dir := []f64{len: 4}
+		defer {
+			unsafe {
+				out_fft.free()
+				out_dir.free()
+			}
+		}
+		f_sub_in.process_into(x_sub, mut out_fft, .forbid_overlap)!
+		d_sub_in.process_into(x_sub, mut out_dir, .forbid_overlap)!
+		for i := 0; i < 4; i++ {
+			assert math.is_finite(out_fft[i]) && math.abs(out_fft[i] - out_dir[i]) <= 1e-319
+		}
+	}
+
+	// 3. Mixed extreme magnitudes (taps [1e-310, 1e308], input [1e308]) whose FFT rescaling
+	//    overflows rounding leakage must fall back to exact causal direct convolution (0.01)
+	//    while preserving error atomicity on genuinely overflowing blocks.
+	mixed_taps := [1e-310, 1e308]
+	mixed_in := [1e308]
+	defer {
+		unsafe {
+			mixed_taps.free()
+			mixed_in.free()
+		}
+	}
+	for pol in policies {
+		mut f_mix := new_fft_fir_filter(FftFirConfig{
+			sample_rate_hz: 1000.0
+			taps:           mixed_taps
+			fft_size:       4
+			nan_policy:     pol
+		})!
+		defer {
+			f_mix.destroy()
+		}
+		mut y_mix := [0.0]
+		defer {
+			unsafe { y_mix.free() }
+		}
+		f_mix.process_into(mixed_in, mut y_mix, .forbid_overlap)!
+		assert math.is_finite(y_mix[0]) && math.abs(y_mix[0] - 0.01) <= 1e-12
+	}
+	// Genuine causal overflow under .reject must still reject error-atomically without touching dst.
+	mut f_ovf := new_fft_fir_filter(FftFirConfig{
+		sample_rate_hz: 1000.0
+		taps:           mixed_taps
+		fft_size:       4
+		nan_policy:     .reject
+	})!
+	defer {
+		f_ovf.destroy()
+	}
+	ovf_in := [1e308, 1e308]
+	mut ovf_dst := [42.0, 43.0]
+	defer {
+		unsafe {
+			ovf_in.free()
+			ovf_dst.free()
+		}
+	}
+	if _ := f_ovf.process_into(ovf_in, mut ovf_dst, .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert ovf_dst[0] == 42.0 && ovf_dst[1] == 43.0
+}

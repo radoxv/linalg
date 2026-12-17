@@ -216,6 +216,72 @@ pub fn (d Dual) ln() !Dual {
 	}
 }
 
+const smallest_normal_f64 = 2.2250738585072014e-308
+const two_pow_53_f64 = 9007199254740992.0
+const max_exp_arg_f64 = 709.782712893384
+
+fn pow_base_deriv(x f64, p f64, v f64) f64 {
+	if p == 0.0 {
+		return 0.0
+	}
+	if math.is_nan(x) || math.is_nan(p) {
+		return math.nan()
+	}
+	// Only use the v / x shortcut when both v and v / x are normal floats (full 53-bit
+	// precision); otherwise route through (p * v) / x or parity-safe magnitude + log-space.
+	if math.is_finite(v) && math.abs(v) >= smallest_normal_f64 {
+		q := v / x
+		if math.is_finite(q) && math.abs(q) >= smallest_normal_f64 {
+			return p * q
+		}
+		scaled := (p * v) / x
+		if math.is_finite(scaled) && scaled != 0.0 {
+			return scaled
+		}
+	}
+	// Determine exact derivative sign from integer exponent parity independently of p - 1.0
+	// rounding (when |p| >= 2^53, p is even and p - 1 is mathematically odd).
+	mut sign := if p < 0.0 { -1.0 } else { 1.0 }
+	if x < 0.0 && math.fmod(math.abs(p), 2.0) == 0.0 {
+		sign = -sign
+	}
+	ax := math.abs(x)
+	ap := math.abs(p)
+	if math.is_finite(ax) && ax > 0.0 && math.is_finite(ap) {
+		pm1 := math.pow(ax, p - 1.0)
+		if math.is_finite(pm1) && pm1 >= smallest_normal_f64 {
+			if ap >= two_pow_53_f64 {
+				q := pm1 / ax
+				mag := if math.is_finite(q) && q >= smallest_normal_f64 {
+					ap * q
+				} else {
+					(ap * pm1) / ax
+				}
+				return sign * mag
+			}
+			return sign * (ap * pm1)
+		}
+		// Avoid subnormal quantization distortion and underflow collapse when |x|^(p - 1)
+		// falls below smallest_normal_f64 by evaluating ln(|p|) + (p - 1) * ln(|x|) directly.
+		if pm1 < smallest_normal_f64 {
+			ln_ax := math.log(ax)
+			log_pow := if ap >= two_pow_53_f64 {
+				p * ln_ax - ln_ax
+			} else {
+				(p - 1.0) * ln_ax
+			}
+			log_mag := math.log(ap) + log_pow
+			if math.is_finite(log_mag) {
+				if log_mag < max_exp_arg_f64 {
+					return sign * math.exp(log_mag)
+				}
+				return sign * math.inf(1)
+			}
+		}
+	}
+	return sign * (ap * math.pow(ax, p - 1.0))
+}
+
 // pow returns d^exp, failing closed with err_domain_error if d.val <= 0.0.
 pub fn (d Dual) pow(exp Dual) !Dual {
 	if d.val <= 0.0 {
@@ -223,20 +289,31 @@ pub fn (d Dual) pow(exp Dual) !Dual {
 	}
 	v := math.pow(d.val, exp.val)
 	ln_b := math.log(d.val)
-	db := if math.is_finite(v) && v != 0.0 {
-		exp.val * (v / d.val)
+	finite_inputs := math.is_finite(d.val) && math.is_finite(exp.val)
+	term_b := if d.deriv == 0.0 && finite_inputs {
+		0.0
 	} else {
-		exp.val * math.pow(d.val, exp.val - 1.0)
+		pow_base_deriv(d.val, exp.val, v) * d.deriv
+	}
+	term_e := if exp.deriv == 0.0 && finite_inputs {
+		0.0
+	} else {
+		vl := v * ln_b
+		if math.is_finite(vl) {
+			vl * exp.deriv
+		} else {
+			v * (ln_b * exp.deriv)
+		}
 	}
 	return Dual{
 		val:   v
-		deriv: db * d.deriv + v * ln_b * exp.deriv
+		deriv: term_b + term_e
 	}
 }
 
 // pow_const returns d^p, failing closed on singular derivative at d.val == 0 (p < 1)
 // or non-integer exponent with d.val < 0. Uses parity-safe derivative p * (v / x)
-// when v = x^p is finite and non-zero so large exact-integer powers preserve sign.
+// when v = x^p is a finite normal float so large exact-integer powers preserve sign.
 pub fn (d Dual) pow_const(p f64) !Dual {
 	if !math.is_finite(p) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'exponent must be finite')
@@ -258,12 +335,8 @@ pub fn (d Dual) pow_const(p f64) !Dual {
 	}
 	v := math.pow(d.val, p)
 	mut dv := 0.0
-	if d.val != 0.0 {
-		if math.is_finite(v) && v != 0.0 {
-			dv = p * (v / d.val) * d.deriv
-		} else {
-			dv = p * math.pow(d.val, p - 1.0) * d.deriv
-		}
+	if d.val != 0.0 && !(d.deriv == 0.0 && math.is_finite(d.val)) {
+		dv = pow_base_deriv(d.val, p, v) * d.deriv
 	}
 	return Dual{
 		val:   v

@@ -731,3 +731,106 @@ fn test_autodiff_numerical_edge_regressions() ! {
 	t.backward_accumulate(l2, 1.0)!
 	assert approx(t.grad(w) or { 0.0 }, 11.0, 1e-12)
 }
+
+fn test_hardening_pow_subnormal_base_zero_and_tiny_exponent() ! {
+	// 1. Subnormal base x = 1e-315 with exponent 0.0: v = 1.0, v / x overflows to +Inf,
+	//    so d/dx must be exact 0.0 (not 0.0 * +Inf = NaN) and d/dy must be ln(1e-315).
+	d_z0 := dual_var(1e-315).pow(dual_const(0.0))!
+	assert d_z0.val == 1.0 && d_z0.deriv == 0.0
+	d_z1 := dual_const(1e-315).pow(dual_var(0.0))!
+	assert d_z1.val == 1.0 && approx(d_z1.deriv, math.log(1e-315), 1e-10)
+
+	// 2. Subnormal base x = 1e-315 with tiny exponent p = 1e-10: v ~ 1.0, v / x = +Inf,
+	//    but true derivative (p * v) / x ~ 1e305 is finite in both pow and pow_const.
+	d_t0 := dual_var(1e-315).pow(dual_const(1e-10))!
+	assert d_t0.is_finite() && d_t0.deriv > 9e304 && d_t0.deriv < 1.1e305
+	d_tc := dual_var(1e-315).pow_const(1e-10)!
+	assert d_tc.is_finite() && d_tc.deriv > 9e304 && d_tc.deriv < 1.1e305
+
+	// 3. Inactive huge tangent term in Dual.pow(dual_var(1e308), dual_const(1.0)) must not
+	//    produce 1 + (+Inf) * 0 = NaN; subnormal v = 2^-1074 must not distort 2 * x;
+	//    and representable underflowed derivative at x = 2, p = -1075 must not collapse to 0.
+	d_huge1 := dual_var(1e308).pow(dual_const(1.0))!
+	assert d_huge1.val == 1e308 && d_huge1.deriv == 1.0
+
+	x_subsq := math.ldexp(0.75, -537)
+	d_subsq := dual_var(x_subsq).pow(dual_const(2.0))!
+	assert math.abs(d_subsq.deriv - 2.0 * x_subsq) <= 1e-174
+	d_subsq_c := dual_var(x_subsq).pow_const(2.0)!
+	assert math.abs(d_subsq_c.deriv - 2.0 * x_subsq) <= 1e-174
+
+	d_negp := dual_var(2.0).pow(dual_const(-1075.0))!
+	expected_negp := -math.ldexp(1075.0, -1076)
+	assert math.is_finite(d_negp.deriv) && math.abs(d_negp.deriv - expected_negp) <= 1e-322
+	d_negp_c := dual_var(2.0).pow_const(-1075.0)!
+	assert math.is_finite(d_negp_c.deriv) && math.abs(d_negp_c.deriv - expected_negp) <= 1e-322
+
+	// Negative base with |p| >= 2^53 (where p - 1 == p in f64) and subnormal v must preserve exact parity sign;
+	// non-zero subnormal pow(x, p-1) must not amplify quantization error; normal v with underflowing v/x must
+	// still preserve representable (p*v)/x.
+	x_par1 := -(1.0 + math.ldexp(180.0, -52))
+	p_par1 := -math.ldexp(1.0, 54)
+	d_par1 := dual_var(x_par1).pow_const(p_par1)!
+	assert math.is_finite(d_par1.deriv) && d_par1.deriv > 0.0
+
+	x_par2 := -(1.0 - 1.11e-16)
+	d_par2 := dual_var(x_par2).pow_const(6.7e18)!
+	assert math.is_finite(d_par2.deriv) && d_par2.deriv < 0.0
+
+	d_subq := dual_var(2.0).pow_const(-1073.9)!
+	expected_subq := -math.exp(math.log(1073.9) - 1074.9 * math.log(2.0))
+	assert math.is_finite(d_subq.deriv) && math.abs(d_subq.deriv - expected_subq) <= 1e-322
+
+	x_normv := math.ldexp(1.4, 358)
+	d_normv := dual_var(x_normv).pow_const(-2.0)!
+	assert d_normv.deriv == -math.ldexp(1.0, -1074)
+
+	// 4. Reverse-mode Tape.pow and Tape.pow_const under strict .reject match Dual exactly.
+	mut t := new_tape(strict_tape_config(32)!)!
+	defer {
+		t.destroy()
+	}
+	bx := t.param(1e-315)!
+	ey := t.param(0.0)!
+	p0 := t.pow(bx, ey)!
+	t.backward(p0)!
+	assert t.value(p0)! == 1.0
+	assert (t.grad(bx) or { math.nan() }) == 0.0
+	assert approx(t.grad(ey) or { math.nan() }, math.log(1e-315), 1e-10)
+
+	t.reset()
+	bx2 := t.param(1e-315)!
+	ey2 := t.constant(1e-10)!
+	p1 := t.pow(bx2, ey2)!
+	t.backward(p1)!
+	g1 := t.grad(bx2) or { math.nan() }
+	assert math.is_finite(g1) && g1 > 9e304 && g1 < 1.1e305
+
+	t.reset()
+	bx3 := t.param(1e-315)!
+	p2 := t.pow_const(bx3, 1e-10)!
+	t.backward(p2)!
+	g2 := t.grad(bx3) or { math.nan() }
+	assert math.is_finite(g2) && g2 > 9e304 && g2 < 1.1e305
+
+	t.reset()
+	bx4 := t.param(x_subsq)!
+	p4 := t.pow_const(bx4, 2.0)!
+	t.backward(p4)!
+	g4 := t.grad(bx4) or { math.nan() }
+	assert math.abs(g4 - 2.0 * x_subsq) <= 1e-174
+
+	t.reset()
+	bx5 := t.param(2.0)!
+	p5 := t.pow_const(bx5, -1075.0)!
+	t.backward(p5)!
+	g5 := t.grad(bx5) or { math.nan() }
+	assert math.is_finite(g5) && math.abs(g5 - expected_negp) <= 1e-322
+
+	t.reset()
+	bx6 := t.param(x_par1)!
+	p6 := t.pow_const(bx6, p_par1)!
+	t.backward(p6)!
+	g6 := t.grad(bx6) or { math.nan() }
+	assert math.is_finite(g6) && g6 > 0.0
+}

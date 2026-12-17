@@ -748,3 +748,775 @@ fn test_optimize_numerical_edge_regressions() ! {
 	}
 	assert s_can.status() == .canceled && !s_can.has_primal()
 }
+
+fn huge_quad_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
+	d := x[0] - 1.0
+	grad[0] = 2e160 * d
+	return 1e160 * d * d
+}
+
+fn steep_quad_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
+	d := x[0] - 1.0
+	grad[0] = 1e20 * d
+	return 0.5 * 1e20 * d * d
+}
+
+fn shifted_quad_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
+	grad[0] = x[0]
+	return 1e20 + 0.5 * x[0] * x[0]
+}
+
+fn shifted_log_cosh_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
+	ax := math.abs(x[0])
+	grad[0] = math.tanh(x[0])
+	return 1e20 + ax + math.log(0.5 * (1.0 + math.exp(-2.0 * ax)))
+}
+
+fn tiny_step_curv_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
+	// Ill-conditioned 2D quadratic evaluated near 1e-156 where ss*yy underflows to 0.0
+	// and 1/sy overflows to +Inf if not guarded before pushing into L-BFGS rho_hist.
+	grad[0] = x[0]
+	grad[1] = 2.0 * x[1]
+	return 0.5 * x[0] * x[0] + x[1] * x[1]
+}
+
+fn test_hardening_lp_nan_constraint_violation_and_phase1_nonfinite() ! {
+	bg := bctx.background()
+
+	// 1. max_constraint_violation must propagate NaN when opposite-sign terms overflow (+Inf - Inf),
+	//    and Solver.solve must report .numerical_failure rather than falsely claiming .optimal.
+	mut p_nan := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_nan.destroy()
+	}
+	_ = p_nan.add_variable(1.0, 0.0, 1e200)!
+	_ = p_nan.add_variable(1.0, 0.0, 1e200)!
+	c_nan := [1e200, -1e200]
+	defer {
+		unsafe { c_nan.free() }
+	}
+	_ = p_nan.add_constraint(c_nan, .le, -1.0)!
+	x_ovf := [1e200, 1e200]
+	defer {
+		unsafe { x_ovf.free() }
+	}
+	viol := p_nan.max_constraint_violation(x_ovf)!
+	assert math.is_nan(viol)
+
+	// Partial-sum overflow to +Inf (on .ge) or -Inf (on .le) must also return NaN, never 0.0.
+	mut p_inf_ovf := new_problem(.minimize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 2
+	})!
+	defer {
+		p_inf_ovf.destroy()
+	}
+	_ = p_inf_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_inf_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_inf_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	c_ge_ovf := [1.0, 1.0, -1.5]
+	c_le_ovf := [-1e308, 1.5e308, 1.5e308]
+	x_ge_ovf := [1e308, 1e308, 1e308]
+	x_le_ovf := [2.0, 1.0, 1.0]
+	defer {
+		unsafe {
+			c_ge_ovf.free()
+			c_le_ovf.free()
+			x_ge_ovf.free()
+			x_le_ovf.free()
+		}
+	}
+	_ = p_inf_ovf.add_constraint(c_ge_ovf, .ge, 1e308)!
+	assert math.is_nan(p_inf_ovf.max_constraint_violation(x_ge_ovf)!)
+	mut p_le_ovf := new_problem(.minimize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 1
+	})!
+	defer {
+		p_le_ovf.destroy()
+	}
+	_ = p_le_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_le_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_le_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_le_ovf.add_constraint(c_le_ovf, .le, 0.0)!
+	assert math.is_nan(p_le_ovf.max_constraint_violation(x_le_ovf)!)
+
+	solver := new_solver(strict_lp_config(64)!)!
+	mut sol_nan := solver.solve(&bg, &p_nan)!
+	defer {
+		sol_nan.destroy()
+	}
+	assert sol_nan.status() == .numerical_failure && !sol_nan.has_primal()
+
+	// 2. Phase I non-finite reduced cost must return .numerical_failure immediately (0 pivots).
+	//    r0 has 0 in x1 so the first pivot on x0 would otherwise succeed and increment iterations.
+	mut p_p1 := new_problem(.minimize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 3
+	})!
+	defer {
+		p_p1.destroy()
+	}
+	_ = p_p1.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_p1.add_variable(1.0, 0.0, math.inf(1))!
+	r0 := [1e-8, 0.0]
+	r1 := [0.0, -1e308]
+	r2 := [0.0, -1e308]
+	defer {
+		unsafe {
+			r0.free()
+			r1.free()
+			r2.free()
+		}
+	}
+	_ = p_p1.add_constraint(r0, .eq, 1e-8)!
+	_ = p_p1.add_constraint(r1, .eq, 0.0)!
+	_ = p_p1.add_constraint(r2, .eq, 0.0)!
+	mut sol_p1 := solver.solve(&bg, &p_p1)!
+	defer {
+		sol_p1.destroy()
+	}
+	assert sol_p1.status() == .numerical_failure && !sol_p1.has_primal() && sol_p1.iterations() == 0
+
+	// 3. Pivot normalization and elimination underflow must return .numerical_failure,
+	//    never falsely certify .unbounded on a bounded LP.
+	mut p_uf := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_uf.destroy()
+	}
+	_ = p_uf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_uf.add_variable(1.0, 0.0, math.inf(1))!
+	c_uf := [1e308, 1e-100]
+	defer {
+		unsafe { c_uf.free() }
+	}
+	_ = p_uf.add_constraint(c_uf, .le, 1.0)!
+	mut sol_uf := solver.solve(&bg, &p_uf)!
+	defer {
+		sol_uf.destroy()
+	}
+	assert sol_uf.status() == .numerical_failure && !sol_uf.has_primal()
+
+	mut p_euf := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_euf.destroy()
+	}
+	_ = p_euf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_euf.add_variable(1.0, 0.0, math.inf(1))!
+	ce0 := [1.0, -1e-315]
+	ce1 := [1e-10, 0.0]
+	defer {
+		unsafe {
+			ce0.free()
+			ce1.free()
+		}
+	}
+	_ = p_euf.add_constraint(ce0, .eq, 0.0)!
+	_ = p_euf.add_constraint(ce1, .le, 1e-20)!
+	mut sol_euf := solver.solve(&bg, &p_euf)!
+	defer {
+		sol_euf.destroy()
+	}
+	assert sol_euf.status() == .numerical_failure && !sol_euf.has_primal()
+
+	// Dyadic nonzero subnormal elimination product where pivot normalization stays normal (-2^-1019)
+	// while elimination produces -1.25*z rounding to -z must not erase a finite bound.
+	z_sub := math.ldexp(1.0, -1074)
+	mut p_dsub := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_dsub.destroy()
+	}
+	_ = p_dsub.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_dsub.add_variable(1.0, 0.0, math.inf(1))!
+	cd0 := [1.0, -math.ldexp(1.0, -1019)]
+	cd1 := [math.ldexp(5.0, -57), -z_sub]
+	defer {
+		unsafe {
+			cd0.free()
+			cd1.free()
+		}
+	}
+	_ = p_dsub.add_constraint(cd0, .eq, 0.0)!
+	_ = p_dsub.add_constraint(cd1, .le, math.ldexp(1.0, -53))!
+	mut sol_dsub := solver.solve(&bg, &p_dsub)!
+	defer {
+		sol_dsub.destroy()
+	}
+	assert sol_dsub.status() == .numerical_failure && !sol_dsub.has_primal()
+
+	// Independent fixture discriminating the subnormal elimination-product guard:
+	// x == 2^-1019, 5*2^-57*x + y <= 1.0 (RHS elimination product is subnormal 1.25*z and does not cancel to 0).
+	mut p_dsub_rhs := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_dsub_rhs.destroy()
+	}
+	_ = p_dsub_rhs.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_dsub_rhs.add_variable(1.0, 0.0, math.inf(1))!
+	cr0 := [1.0, 0.0]
+	cr1 := [math.ldexp(5.0, -57), 1.0]
+	defer {
+		unsafe {
+			cr0.free()
+			cr1.free()
+		}
+	}
+	_ = p_dsub_rhs.add_constraint(cr0, .eq, math.ldexp(1.0, -1019))!
+	_ = p_dsub_rhs.add_constraint(cr1, .le, 1.0)!
+	mut sol_dsub_rhs := solver.solve(&bg, &p_dsub_rhs)!
+	defer {
+		sol_dsub_rhs.destroy()
+	}
+	assert sol_dsub_rhs.status() == .numerical_failure && !sol_dsub_rhs.has_primal()
+
+	// Multi-band scaled dot product catches hidden lower-band inequality violation (x = z, y = z, x - y + 2^-1001*z <= 1).
+	mut p_mband := new_problem(.maximize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 3
+	})!
+	defer {
+		p_mband.destroy()
+	}
+	_ = p_mband.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_mband.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_mband.add_variable(1.0, 0.0, math.inf(1))!
+	cmb0 := [1.0, 0.0, -1.0]
+	cmb1 := [0.0, 1.0, -1.0]
+	cmb2 := [1.0, -1.0, math.ldexp(1.0, -1001)]
+	defer {
+		unsafe {
+			cmb0.free()
+			cmb1.free()
+			cmb2.free()
+		}
+	}
+	_ = p_mband.add_constraint(cmb0, .eq, 0.0)!
+	_ = p_mband.add_constraint(cmb1, .eq, 0.0)!
+	_ = p_mband.add_constraint(cmb2, .le, 1.0)!
+	mut sol_mband := solver.solve(&bg, &p_mband)!
+	defer {
+		sol_mband.destroy()
+	}
+	assert sol_mband.status() == .numerical_failure && !sol_mband.has_primal()
+
+	// Limiting positive coefficient below pivot_tol alongside order-1 cancelling terms (1e-13*z <= 1)
+	// and finite-box variable leaking a tiny nonzero ray component (0 <= x <= 1, x = 2^-40*y)
+	// must NOT certify .unbounded.
+	mut p_tiny_c := new_problem(.maximize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 3
+	})!
+	defer {
+		p_tiny_c.destroy()
+	}
+	_ = p_tiny_c.add_variable(0.0, 0.0, math.inf(1))!
+	_ = p_tiny_c.add_variable(0.0, 0.0, math.inf(1))!
+	_ = p_tiny_c.add_variable(1.0, 0.0, math.inf(1))!
+	ct_2 := [1.0, -1.0, 1e-13]
+	defer {
+		unsafe { ct_2.free() }
+	}
+	_ = p_tiny_c.add_constraint(cmb0, .eq, 0.0)!
+	_ = p_tiny_c.add_constraint(cmb1, .eq, 0.0)!
+	_ = p_tiny_c.add_constraint(ct_2, .le, 1.0)!
+	mut sol_tiny_c := solver.solve(&bg, &p_tiny_c)!
+	defer {
+		sol_tiny_c.destroy()
+	}
+	assert sol_tiny_c.status() == .numerical_failure && !sol_tiny_c.has_primal()
+
+	mut p_box_ray := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_box_ray.destroy()
+	}
+	_ = p_box_ray.add_variable(math.ldexp(1.0, 14), 0.0, 1.0)!
+	_ = p_box_ray.add_variable(0.0, 0.0, math.inf(1))!
+	cbr := [1.0, -math.ldexp(1.0, -40)]
+	defer {
+		unsafe { cbr.free() }
+	}
+	_ = p_box_ray.add_constraint(cbr, .eq, 0.0)!
+	mut sol_box_ray := solver.solve(&bg, &p_box_ray)!
+	defer {
+		sol_box_ray.destroy()
+	}
+	assert sol_box_ray.status() == .numerical_failure && !sol_box_ray.has_primal()
+
+	// Sub-1e-14 box-bound ray component (0 <= x <= 1, x = 2^-48*y, max 2^20*x) passes saw_pos_entry
+	// and independently exercises the finite-box 0.0 clamp inside validate_lp_unbounded_ray.
+	mut p_box_clamp := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_box_clamp.destroy()
+	}
+	_ = p_box_clamp.add_variable(math.ldexp(1.0, 20), 0.0, 1.0)!
+	_ = p_box_clamp.add_variable(0.0, 0.0, math.inf(1))!
+	cbc := [1.0, -math.ldexp(1.0, -48)]
+	defer {
+		unsafe { cbc.free() }
+	}
+	_ = p_box_clamp.add_constraint(cbc, .eq, 0.0)!
+	mut sol_box_clamp := solver.solve(&bg, &p_box_clamp)!
+	defer {
+		sol_box_clamp.destroy()
+	}
+	assert sol_box_clamp.status() == .numerical_failure && !sol_box_clamp.has_primal()
+
+	// Compensated LHS overflow (sum + comp overflows even when raw partial sums stay finite) returns NaN.
+	mut p_comp_ovf := new_problem(.minimize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 1
+	})!
+	defer {
+		p_comp_ovf.destroy()
+	}
+	_ = p_comp_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_comp_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_comp_ovf.add_variable(1.0, 0.0, math.inf(1))!
+	cco := [1.0, 1.0, 1.0]
+	x_co := [math.max_f64, math.ldexp(1.0, 969), math.ldexp(1.0, 969)]
+	defer {
+		unsafe {
+			cco.free()
+			x_co.free()
+		}
+	}
+	_ = p_comp_ovf.add_constraint(cco, .ge, 0.0)!
+	assert math.is_nan(p_comp_ovf.max_constraint_violation(x_co)!)
+
+	// Folding -rhs into TwoSum catches sub-ULP residual violation (x + 2^-24 <= 2^30 at x = 2^30).
+	mut p_rhs_sub := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_rhs_sub.destroy()
+	}
+	_ = p_rhs_sub.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_rhs_sub.add_variable(0.0, math.ldexp(1.0, -24), math.ldexp(1.0, -24))!
+	crs := [1.0, 1.0]
+	x_rs := [math.ldexp(1.0, 30), math.ldexp(1.0, -24)]
+	defer {
+		unsafe {
+			crs.free()
+			x_rs.free()
+		}
+	}
+	_ = p_rhs_sub.add_constraint(crs, .le, math.ldexp(1.0, 30))!
+	assert math.abs(p_rhs_sub.max_constraint_violation(x_rs)! - math.ldexp(1.0, -24)) <= 1e-18
+	mut sol_rhs_sub := solver.solve(&bg, &p_rhs_sub)!
+	defer {
+		sol_rhs_sub.destroy()
+	}
+	assert sol_rhs_sub.status() == .numerical_failure && !sol_rhs_sub.has_primal()
+
+	// Cancellation-safe constraint violation & fixed-variable RHS adjustment: (2^54, 1, 2^54) with x + y - z <= 0.
+	mut p_fix_infeas := new_problem(.maximize, ProblemLimits{
+		max_vars:        4
+		max_constraints: 2
+	})!
+	defer {
+		p_fix_infeas.destroy()
+	}
+	two54 := math.ldexp(1.0, 54)
+	_ = p_fix_infeas.add_variable(0.0, two54, two54)!
+	_ = p_fix_infeas.add_variable(0.0, 1.0, 1.0)!
+	_ = p_fix_infeas.add_variable(0.0, two54, two54)!
+	_ = p_fix_infeas.add_variable(1.0, 0.0, math.inf(1))!
+	cfi0 := [1.0, 1.0, -1.0, 0.0]
+	cfi1 := [0.0, 0.0, 0.0, -1.0]
+	x_fi := [two54, 1.0, two54, 0.0]
+	defer {
+		unsafe {
+			cfi0.free()
+			cfi1.free()
+			x_fi.free()
+		}
+	}
+	_ = p_fix_infeas.add_constraint(cfi0, .le, 0.0)!
+	_ = p_fix_infeas.add_constraint(cfi1, .le, 1.0)!
+	assert math.abs(p_fix_infeas.max_constraint_violation(x_fi)! - 1.0) <= 1e-12
+	mut sol_fi := solver.solve(&bg, &p_fix_infeas)!
+	defer {
+		sol_fi.destroy()
+	}
+	assert sol_fi.status() == .infeasible && !sol_fi.has_primal()
+
+	// Non-dyadic well-conditioned unbounded LPs and duplicate-equality feasible LPs must succeed cleanly.
+	mut p_nd_ub1 := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 1
+	})!
+	defer {
+		p_nd_ub1.destroy()
+	}
+	_ = p_nd_ub1.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_nd_ub1.add_variable(1.0, 0.0, math.inf(1))!
+	cnu1 := [0.48749959667037046, -0.6530866103927836]
+	defer {
+		unsafe { cnu1.free() }
+	}
+	_ = p_nd_ub1.add_constraint(cnu1, .le, 0.0)!
+	mut sol_nd_ub1 := solver.solve(&bg, &p_nd_ub1)!
+	defer {
+		sol_nd_ub1.destroy()
+	}
+	assert sol_nd_ub1.status() == .unbounded && !sol_nd_ub1.has_primal()
+
+	mut p_nd_ub2 := new_problem(.maximize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 2
+	})!
+	defer {
+		p_nd_ub2.destroy()
+	}
+	_ = p_nd_ub2.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_nd_ub2.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_nd_ub2.add_variable(1.0, 0.0, math.inf(1))!
+	cnu2_0 := [0.48749959667037046, -0.6530866103927836, 0.0]
+	cnu2_1 := [0.0, 0.6530866103927836, -0.3712345678901234]
+	defer {
+		unsafe {
+			cnu2_0.free()
+			cnu2_1.free()
+		}
+	}
+	_ = p_nd_ub2.add_constraint(cnu2_0, .eq, 0.0)!
+	_ = p_nd_ub2.add_constraint(cnu2_1, .le, 1.0)!
+	mut sol_nd_ub2 := solver.solve(&bg, &p_nd_ub2)!
+	defer {
+		sol_nd_ub2.destroy()
+	}
+	assert sol_nd_ub2.status() == .unbounded && !sol_nd_ub2.has_primal()
+
+	mut p_par_ub := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_par_ub.destroy()
+	}
+	_ = p_par_ub.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_par_ub.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_par_ub.add_constraint(cnu1, .le, 1.0)!
+	_ = p_par_ub.add_constraint(cnu1, .le, 2.0)!
+	mut sol_par_ub := solver.solve(&bg, &p_par_ub)!
+	defer {
+		sol_par_ub.destroy()
+	}
+	assert sol_par_ub.status() == .unbounded && !sol_par_ub.has_primal()
+
+	mut p_dup_eq := new_problem(.minimize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 2
+	})!
+	defer {
+		p_dup_eq.destroy()
+	}
+	_ = p_dup_eq.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_dup_eq.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_dup_eq.add_variable(1.0, 0.0, math.inf(1))!
+	cdup := [0.2469199745477622, 0.34291693666331746, 0.7109911500045955]
+	defer {
+		unsafe { cdup.free() }
+	}
+	_ = p_dup_eq.add_constraint(cdup, .eq, 1.0)!
+	_ = p_dup_eq.add_constraint(cdup, .eq, 1.0)!
+	mut sol_dup_eq := solver.solve(&bg, &p_dup_eq)!
+	defer {
+		sol_dup_eq.destroy()
+	}
+	assert sol_dup_eq.status() == .optimal
+	assert math.abs((sol_dup_eq.objective() or { 0.0 }) - 1.0 / 0.7109911500045955) <= 1e-9
+
+	mut p_3v_ub := new_problem(.minimize, ProblemLimits{
+		max_vars:        3
+		max_constraints: 2
+	})!
+	defer {
+		p_3v_ub.destroy()
+	}
+	a3 := 0.5342000854357443
+	b3 := 0.714181990239215
+	c3 := 0.9193274514612821
+	_ = p_3v_ub.add_variable(-1.0, 0.0, math.inf(1))!
+	_ = p_3v_ub.add_variable(a3, 0.0, math.inf(1))!
+	_ = p_3v_ub.add_variable(b3, 0.0, 7.0)!
+	c3_0 := [a3, -b3, c3]
+	c3_1 := [c3, a3, b3]
+	defer {
+		unsafe {
+			c3_0.free()
+			c3_1.free()
+		}
+	}
+	_ = p_3v_ub.add_constraint(c3_0, .eq, 0.5)!
+	_ = p_3v_ub.add_constraint(c3_1, .ge, 0.1)!
+	mut sol_3v_ub := solver.solve(&bg, &p_3v_ub)!
+	defer {
+		sol_3v_ub.destroy()
+	}
+	assert sol_3v_ub.status() == .unbounded && !sol_3v_ub.has_primal()
+
+	// True exact zero elimination on a genuinely unbounded LP still certifies .unbounded.
+	mut p_ub := new_problem(.maximize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_ub.destroy()
+	}
+	_ = p_ub.add_variable(1.0, 0.0, math.inf(1))!
+	_ = p_ub.add_variable(1.0, 0.0, math.inf(1))!
+	cub := [1.0, -1.0]
+	defer {
+		unsafe { cub.free() }
+	}
+	_ = p_ub.add_constraint(cub, .eq, 0.0)!
+	_ = p_ub.add_constraint(cub, .le, 1.0)!
+	mut sol_ub := solver.solve(&bg, &p_ub)!
+	defer {
+		sol_ub.destroy()
+	}
+	assert sol_ub.status() == .unbounded && !sol_ub.has_primal()
+
+	// 4. Valid subnormal pivot (> configured pivot_tol) must not turn zero entries into 0 * +Inf = NaN.
+	mut p_sub := new_problem(.minimize, ProblemLimits{
+		max_vars:        2
+		max_constraints: 2
+	})!
+	defer {
+		p_sub.destroy()
+	}
+	sv0 := p_sub.add_variable(1.0, 0.0, math.inf(1))!
+	sv1 := p_sub.add_variable(1.0, 0.0, math.inf(1))!
+	sr0 := [1e-315, 0.0]
+	sr1 := [0.0, 1.0]
+	defer {
+		unsafe {
+			sr0.free()
+			sr1.free()
+		}
+	}
+	_ = p_sub.add_constraint(sr0, .eq, 1e-315)!
+	_ = p_sub.add_constraint(sr1, .ge, 2.0)!
+	sub_solver := new_solver(LpSolverConfig{
+		max_iterations:  32
+		feasibility_tol: 1e-9
+		optimality_tol:  1e-9
+		pivot_tol:       1e-320
+	})!
+	mut sol_sub := sub_solver.solve(&bg, &p_sub)!
+	defer {
+		sol_sub.destroy()
+	}
+	assert sol_sub.status() == .optimal
+	assert math.abs((sol_sub.value(sv0) or { -1.0 }) - 1.0) <= 1e-9
+	assert math.abs((sol_sub.value(sv1) or { -1.0 }) - 2.0) <= 1e-9
+}
+
+fn test_hardening_continuous_lbfgs_huge_grad_subnormal_curv_and_steep_step() ! {
+	bg := bctx.background()
+
+	// 1. L-BFGS with ||g|| > 1.34e154 (so g . (-g) overflows to -Inf) must still accept the exact
+	//    finite minimum rather than rejecting every trial point with f_trial > -Inf.
+	mut obj_huge := new_objective(1, huge_quad_eval, unsafe { nil })!
+	defer {
+		obj_huge.destroy()
+	}
+	x0_h := [2.0]
+	defer {
+		unsafe { x0_h.free() }
+	}
+	cfg_huge := ContinuousConfig{
+		method:          .lbfgs
+		max_iterations:  20
+		max_evals:       100
+		grad_tol:        1e-6
+		approx_grad_tol: 1e-3
+		step_tol:        1e-12
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    0.5e-160
+		history_size:    5
+	}
+	mut sol_huge := minimize(&bg, &obj_huge, x0_h, cfg_huge)!
+	defer {
+		sol_huge.destroy()
+	}
+	assert sol_huge.status() == .optimal
+	assert math.abs((sol_huge.value_at(0) or { 0.0 }) - 1.0) <= 1e-12
+
+	// 2. Steep objective with valid small initial_step (2e-20 < 1e-16) must backtrack to 1e-20
+	//    instead of aborting immediately on a hardcoded alpha < 1e-16 cutoff.
+	mut obj_steep := new_objective(1, steep_quad_eval, unsafe { nil })!
+	defer {
+		obj_steep.destroy()
+	}
+	methods := [ContinuousMethod.gradient_descent, ContinuousMethod.lbfgs]!
+	for method in methods {
+		cfg_steep := ContinuousConfig{
+			method:          method
+			max_iterations:  20
+			max_evals:       100
+			grad_tol:        1e-6
+			approx_grad_tol: 1e-3
+			step_tol:        1e-12
+			armijo_c1:       1e-4
+			backtrack_ratio: 0.5
+			initial_step:    2e-20
+			history_size:    if method == .lbfgs { 5 } else { 0 }
+		}
+		mut sol_steep := minimize(&bg, &obj_steep, x0_h, cfg_steep)!
+		defer {
+			sol_steep.destroy()
+		}
+		assert sol_steep.status() == .optimal
+		assert math.abs((sol_steep.value_at(0) or { 0.0 }) - 1.0) <= 1e-12
+	}
+
+	// 3. L-BFGS curvature admissibility must reject non-finite 1/sy (subnormal sy) and
+	//    nearly-orthogonal pairs whose ss*yy underflows to 0.0 while admitting valid pairs.
+	admit_sub, _, _ := lbfgs_admit_curvature(1e-316, 1e-316, 1e-316)
+	assert !admit_sub
+	admit_orth, _, _ := lbfgs_admit_curvature(1e-200, 1e-200, 1e-215)
+	assert !admit_orth
+	admit_inf, _, _ := lbfgs_admit_curvature(math.inf(1), 1.0, 1.0)
+	assert !admit_inf
+	admit_ok, rho_ok, gamma_ok := lbfgs_admit_curvature(1e-200, 1e-200, 1e-200)
+	assert admit_ok && math.is_finite(rho_ok) && math.is_finite(gamma_ok) && gamma_ok > 0.0
+
+	// 4. L-BFGS at underflowed objective scale (x = 2^-540, initial_step = 2.0 on f = 0.5 * x^2)
+	//    must not accept oscillating non-improving x_trial = -x and must backtrack to x = 0.0.
+	mut obj_osc := new_objective(1, quadratic_eval, unsafe { nil })!
+	defer {
+		obj_osc.destroy()
+	}
+	x0_osc := [math.ldexp(1.0, -540)]
+	defer {
+		unsafe { x0_osc.free() }
+	}
+	cfg_osc := ContinuousConfig{
+		method:          .lbfgs
+		max_iterations:  20
+		max_evals:       100
+		grad_tol:        1e-170
+		approx_grad_tol: 1e-165
+		step_tol:        1e-170
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    2.0
+		history_size:    4
+	}
+	mut sol_osc := minimize(&bg, &obj_osc, x0_osc, cfg_osc)!
+	defer {
+		sol_osc.destroy()
+	}
+	assert sol_osc.status() == .optimal && sol_osc.iterations() <= 2
+	assert math.abs(sol_osc.value_at(0) or { 1.0 }) <= 1e-170
+
+	// 5. Shifted objective f(x) = 1e20 + 0.5 * x^2 where f + c1 * pred_dot rounds to f even though
+	//    c1 * pred_dot != 0 must also backtrack from initial_step = 2.0 to x = 0.0 instead of oscillating.
+	mut obj_sh := new_objective(1, shifted_quad_eval, unsafe { nil })!
+	defer {
+		obj_sh.destroy()
+	}
+	x0_sh := [1.0]
+	defer {
+		unsafe { x0_sh.free() }
+	}
+	cfg_sh := ContinuousConfig{
+		method:          .lbfgs
+		max_iterations:  20
+		max_evals:       100
+		grad_tol:        1e-8
+		approx_grad_tol: 1e-4
+		step_tol:        1e-12
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    2.0
+		history_size:    4
+	}
+	mut sol_sh := minimize(&bg, &obj_sh, x0_sh, cfg_sh)!
+	defer {
+		sol_sh.destroy()
+	}
+	assert sol_sh.status() == .optimal && sol_sh.iterations() <= 2
+	assert math.abs(sol_sh.value_at(0) or { 1.0 }) <= 1e-12
+
+	// 6. Shifted smooth convex objective f(x) = 1e20 + log(cosh(x)) starting on a flat-slope
+	//    plateau (x0 = 32, initial_step = 1) must still expand via Wolfe to reach x = 0.0.
+	mut obj_lc := new_objective(1, shifted_log_cosh_eval, unsafe { nil })!
+	defer {
+		obj_lc.destroy()
+	}
+	x0_lc := [32.0]
+	defer {
+		unsafe { x0_lc.free() }
+	}
+	cfg_lc := ContinuousConfig{
+		method:          .lbfgs
+		max_iterations:  20
+		max_evals:       100
+		grad_tol:        1e-8
+		approx_grad_tol: 1e-4
+		step_tol:        1e-12
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    1.0
+		history_size:    4
+	}
+	mut sol_lc := minimize(&bg, &obj_lc, x0_lc, cfg_lc)!
+	defer {
+		sol_lc.destroy()
+	}
+	assert sol_lc.status() == .optimal
+	assert math.abs(sol_lc.value_at(0) or { 1.0 }) <= 1e-8
+
+	mut obj_tiny := new_objective(2, tiny_step_curv_eval, unsafe { nil })!
+	defer {
+		obj_tiny.destroy()
+	}
+	x0_tiny := [1e-158, 1e-158]
+	defer {
+		unsafe { x0_tiny.free() }
+	}
+	cfg_tiny := ContinuousConfig{
+		method:          .lbfgs
+		max_iterations:  100
+		max_evals:       300
+		grad_tol:        1e-162
+		approx_grad_tol: 1e-160
+		step_tol:        1e-165
+		armijo_c1:       1e-4
+		backtrack_ratio: 0.5
+		initial_step:    0.25
+		history_size:    4
+	}
+	mut sol_tiny := minimize(&bg, &obj_tiny, x0_tiny, cfg_tiny)!
+	defer {
+		sol_tiny.destroy()
+	}
+	assert sol_tiny.status() == .optimal
+	assert math.abs(sol_tiny.value_at(0) or { 1.0 }) <= 1e-161
+	assert math.abs(sol_tiny.value_at(1) or { 1.0 }) <= 1e-161
+}

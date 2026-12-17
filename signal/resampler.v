@@ -190,24 +190,37 @@ pub fn (r &Resampler) max_output_len(input_len int) !int {
 	up_u := u64(r.up_val)
 	down_u := u64(r.down_val)
 	phase_u := u64(r.phase)
-	// Decompose input_len = q * down + rem so representable downsampled output counts
-	// (e.g. max_int at 3/7) never spuriously overflow intermediate input_len * up.
+	// Decompose input_len = q * down + rem and compute rem * up = q_rem * down + r_rem
+	// with 0 <= r_rem < down via overflow-free binary long division (since rem < down <= max_int,
+	// 2 * r_rem and r_rem + rem stay strictly below 2 * down < max_u64).
 	q := in_u / down_u
 	rem := in_u % down_u
 	base := memory.checked_mul_u64(q, up_u) or { return translate_memory_error(err) }
-	rem_ticks := memory.checked_mul_u64(rem, up_u) or { return translate_memory_error(err) }
-	mut out_u64 := u64(0)
-	if rem_ticks > phase_u {
-		extra := u64(1) + (rem_ticks - u64(1) - phase_u) / down_u
-		out_u64 = memory.checked_add_u64(base, extra) or { return translate_memory_error(err) }
-	} else {
-		// Need 1 + floor((q * down * up - deficit) / down) = q * up + 1 - ceil(deficit / down).
-		deficit := phase_u - rem_ticks + u64(1)
-		borrow := u64(1) + (deficit - u64(1)) / down_u
-		if borrow > base + u64(1) {
-			return 0
+	mut q_rem := u64(0)
+	mut r_rem := u64(0)
+	if rem > 0 {
+		for bit := 62; bit >= 0; bit-- {
+			q_rem <<= 1
+			r_rem <<= 1
+			if r_rem >= down_u {
+				r_rem -= down_u
+				q_rem++
+			}
+			if ((up_u >> u64(bit)) & u64(1)) != 0 {
+				r_rem += rem
+				if r_rem >= down_u {
+					r_rem -= down_u
+					q_rem++
+				}
+			}
 		}
-		out_u64 = base + u64(1) - borrow
+	}
+	total_q := memory.checked_add_u64(base, q_rem) or { return translate_memory_error(err) }
+	// Outputs occur at phase + m * down < total_q * down + r_rem (0 <= phase, r_rem < down).
+	out_u64 := if r_rem > phase_u {
+		memory.checked_add_u64(total_q, u64(1)) or { return translate_memory_error(err) }
+	} else {
+		total_q
 	}
 	if out_u64 > u64(max_int) {
 		return errors.new_literal(err_overflow, .invalid_input, 'resampler output length overflows int')
