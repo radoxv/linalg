@@ -5,7 +5,7 @@ import linalg
 import math
 
 fn run() ! {
-	assert linalg.version == '0.2.2'
+	assert linalg.version == '0.2.3'
 	cfg := linalg.strict_factor_config()
 	cfg.validate()!
 
