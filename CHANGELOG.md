@@ -4,6 +4,8 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+- Use bounded stack scratch for small callback gradients, publish tape matvec handles only after recording, and consolidate reverse-sweep scratch without changing error atomicity. Exercise independent autodiff tapes concurrently in `make tsan`.
+- Upgrade the lint policy to vlint 0.5.4, DRIFT to 0.19.0, and shared workflows to v1.0.11.
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 
 ## 0.2.2

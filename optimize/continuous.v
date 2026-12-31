@@ -114,10 +114,28 @@ pub fn (o &Objective) evaluate_into(x []f64, mut dst []f64) !f64 {
 			return errors.new_literal(err_nan_or_inf, .invalid_input, 'x contains non-finite value')
 		}
 	}
-	mut grad_tmp := []f64{len: o.n}
+	if o.n <= 32 {
+		mut grad_storage := [32]f64{}
+		// Cast the fixed array directly; V can heap-promote addresses of its elements.
+		mut grad_tmp := unsafe {
+			[]f64(array{
+				data:         voidptr(grad_storage)
+				len:          o.n
+				cap:          o.n
+				element_size: int(sizeof(f64))
+				flags:        .nofree | .nogrow
+			})
+		}
+		return o.evaluate_staged(x, mut dst, mut grad_tmp)
+	}
+	mut grad_tmp := []f64{len: o.n} // vlint:allow(mem-into-direct-alloc): unbounded callback gradient must remain private until validation succeeds
 	defer {
 		unsafe { grad_tmp.free() }
 	}
+	return o.evaluate_staged(x, mut dst, mut grad_tmp)
+}
+
+fn (o &Objective) evaluate_staged(x []f64, mut dst []f64, mut grad_tmp []f64) !f64 {
 	f := o.eval_fn(x, mut grad_tmp, o.user_data) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_callback_failed, .unavailable, 'objective callback failed')

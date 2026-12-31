@@ -430,14 +430,43 @@ pub fn gradient_forward_into(f VectorDualFn, x []f64, mut dst []f64, user_data v
 			}
 		}
 	}
-	mut args := []Dual{len: x.len}
-	mut grad_tmp := []f64{len: x.len}
+	if x.len <= 32 {
+		mut args_storage := [32]Dual{}
+		mut grad_storage := [32]f64{}
+		// Cast the fixed arrays directly; V can heap-promote addresses of their elements.
+		mut args := unsafe {
+			[]Dual(array{
+				data:         voidptr(args_storage)
+				len:          x.len
+				cap:          x.len
+				element_size: int(sizeof(Dual))
+				flags:        .nofree | .nogrow
+			})
+		}
+		mut grad_tmp := unsafe {
+			[]f64(array{
+				data:         voidptr(grad_storage)
+				len:          x.len
+				cap:          x.len
+				element_size: int(sizeof(f64))
+				flags:        .nofree | .nogrow
+			})
+		}
+		return gradient_forward_staged(f, x, mut dst, user_data, nan_policy, mut args, mut
+			grad_tmp)
+	}
+	mut args := []Dual{len: x.len} // vlint:allow(mem-into-direct-alloc): the callback requires a full-width Dual vector at every seed
+	mut grad_tmp := []f64{len: x.len} // vlint:allow(mem-into-direct-alloc): all seeds must succeed before publishing to a possibly aliased dst
 	defer {
 		unsafe {
 			args.free()
 			grad_tmp.free()
 		}
 	}
+	return gradient_forward_staged(f, x, mut dst, user_data, nan_policy, mut args, mut grad_tmp)
+}
+
+fn gradient_forward_staged(f VectorDualFn, x []f64, mut dst []f64, user_data voidptr, nan_policy kernels.NanPolicy, mut args []Dual, mut grad_tmp []f64) !f64 {
 	for j := 0; j < x.len; j++ {
 		args[j] = dual_const(x[j])
 	}
