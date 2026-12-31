@@ -4,6 +4,8 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+- Split LP setup, simplex phases, and solution checks into private helpers without changing solver behavior.
+
 ## 0.2.3
 
 - Use bounded stack scratch for small callback gradients, publish tape matvec handles only after recording, and consolidate reverse-sweep scratch without changing error atomicity. Exercise independent autodiff tapes concurrently in `make tsan`.
