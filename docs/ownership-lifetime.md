@@ -50,7 +50,7 @@ therefore declares explicit ownership, handle invalidation, and teardown rules.
 | `gemv_into`, `gemm_into`, `trsv_into`, `solve_into`, `LuFactor`/`QrFactor`/`CholeskyFactor` `solve_into` | `dst` must be strictly disjoint from all input views (`err_overlap_denied`) | Inputs validated & staged before committing to `dst`; `dst` unchanged on any error |
 | `FftPlan.transform_into`, `Window.apply_into`, `FirFilter.process_into`, `FftFirFilter.process_into`, `IirFilter.process_into` | Explicit `memory.AliasPolicy`: `.forbid_overlap` rejects any byte-span overlap (`err_overlap_denied`); `.allow_overlap` stages safely (handles exact in-place and arbitrary shifted overlap without corrupting unread samples) | Inputs and lengths validated before mutating `dst` or filter delay/overlap state |
 | `Resampler.push_into` | `dst` must be strictly disjoint from `input` (`err_overlap_denied`); `dst.len >= max_output_len(input.len)` (`err_length_mismatch`) | Validates overlap, finiteness, and output length before mutating history/phase or `dst` |
-| `Tape.matvec_into` | Arbitrary overlap between `x` and `dst` allowed (output handles staged before writing `dst`) | Checks `cap - len >= required` before recording any node |
+| `Tape.matvec_into` | Arbitrary overlap between `x` and `dst` allowed (publishes row-end handles only after recording) | Checks `cap - len >= required` before recording any node; `dst` untouched on failure |
 | `Objective.evaluate_into`, `gradient_forward_into` | Arbitrary overlap between `x` and `dst` allowed (staged gradient buffer) | `dst` untouched if callback fails or yields non-finite values |
 
 ## Error Teardown & `-gc none` Rules

@@ -51,6 +51,38 @@ fn vec_sum_squares_dual(xs []Dual, _ voidptr) !Dual {
 	return acc
 }
 
+fn vec_fail_last_seed(xs []Dual, user_data voidptr) !Dual {
+	if xs[xs.len - 1].deriv != 0.0 {
+		return dual(0.0, math.nan())
+	}
+	return vec_sum_squares_dual(xs, user_data)
+}
+
+fn test_gradient_forward_into_atomic_at_scratch_boundary() ! {
+	for n in 32 .. 34 {
+		mut x := []f64{len: n, init: 2.0}
+		defer {
+			unsafe { x.free() }
+		}
+		if _ := gradient_forward_into(vec_fail_last_seed, x, mut x, unsafe { nil },
+			.reject)
+		{
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		for v in x {
+			assert v == 2.0
+		}
+		assert gradient_forward_into(vec_sum_squares_dual, x, mut x, unsafe { nil },
+			.reject)! == 4.0 * f64(n)
+		for v in x {
+			assert v == 4.0
+		}
+	}
+}
+
 fn vec_poly_dual(xs []Dual, _ voidptr) !Dual {
 	// f(x0, x1, x2) = x0^3 + 2*x0*x1 - sin(x1) + exp(x2)
 	p0 := xs[0].pow_const(3.0)!
@@ -488,6 +520,18 @@ fn test_tape_tensor_matvec_dot_and_atomicity() ! {
 	assert approx(t.grad(xv[0]) or { 0.0 }, 12.0, 1e-12)
 	assert approx(t.grad(xv[1]) or { 0.0 }, 16.0, 1e-12)
 
+	// A finite coefficient overflows only while recording the second row.
+	a_ten.set_2d(1, 0, math.max_f64)!
+	saved_len := t.len()
+	if _ := t.matvec_into(a_ten.as_view()!, xv, mut yv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert t.len() == saved_len && t.has_gradients()
+	assert t.value(yv[0])! == 0.0 && t.value(yv[1])! == 2.0
+
 	// Capacity-exceeded error atomicity on single-node and matvec_into.
 	mut small := new_tape(strict_tape_config(3)!)!
 	defer {
@@ -539,6 +583,65 @@ fn test_tape_tensor_matvec_dot_and_atomicity() ! {
 	}
 	// Previous adjoint preserved atomically!
 	assert approx(t_ov.grad(b0) or { 0.0 }, 1e308, 1e295)
+}
+
+fn concurrent_tape_worker(seed int) u64 {
+	cfg := TapeConfig{
+		max_nodes:  4
+		nan_policy: .reject
+	}
+	mut first_id := u64(0)
+	for i in 0 .. 64 {
+		mut tape := new_tape(cfg) or {
+			errors.destroy_error(err)
+			return 0
+		}
+		defer {
+			tape.destroy()
+		}
+		x := f64(seed + i)
+		p := tape.param(x) or {
+			errors.destroy_error(err)
+			return 0
+		}
+		loss := tape.square(p) or {
+			errors.destroy_error(err)
+			return 0
+		}
+		tape.backward(loss) or {
+			errors.destroy_error(err)
+			return 0
+		}
+		if (tape.grad(p) or { return 0 }) != 2.0 * x {
+			return 0
+		}
+		if i == 0 {
+			first_id = p.tape_id
+		}
+	}
+	return first_id
+}
+
+fn test_concurrent_independent_tapes() {
+	worker_count := 4
+	mut workers := []thread u64{cap: worker_count}
+	for i in 0 .. worker_count {
+		workers << spawn concurrent_tape_worker(i + 1)
+	}
+	ids := workers.wait()
+	defer {
+		unsafe {
+			ids.free()
+			workers.free()
+		}
+	}
+	assert ids.len == worker_count
+	for i, id in ids {
+		assert id != 0
+		for j in 0 .. i {
+			assert id != ids[j]
+		}
+	}
 }
 
 fn test_gradient_check_derivative_and_gradient() ! {

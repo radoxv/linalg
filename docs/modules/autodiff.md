@@ -58,7 +58,7 @@ with generation/tape-ID-checked `Var` handles and differentiable tensor
   - Recorded vector/matrix operations:
     `sum(vars []Var) !Var`, `dot(a []Var, b []Var) !Var`,
     `squared_norm(a []Var) !Var`,
-    `matvec_into(a tensor.TensorView[f64], x []Var, mut dst []Var) !` (records $y = Ax$ atomically: verifies remaining capacity `cap - len >= required` before mutating tape and stages output handles before committing to `dst`, so `x` and `dst` may safely alias).
+    `matvec_into(a tensor.TensorView[f64], x []Var, mut dst []Var) !` (records $y = Ax$ atomically: verifies remaining capacity `cap - len >= required` before mutating tape and publishes row-end handles only after recording succeeds, so `x` and `dst` may safely alias).
   - Adjoint sweeps & lifecycle:
     `zero_grad() !`, `backward(loss Var) !` (fresh reverse sweep from seed `1.0`; error-atomic on non-finite adjoints under `.reject`),
     `backward_accumulate(loss Var, seed f64) !` (computes a fresh local sweep seeded with `seed` at `loss`, verifies finiteness under `nan_policy`, and adds the sweep contribution into `adjoints` without double-counting prior intermediate adjoints),

@@ -504,6 +504,28 @@ fn test_continuous_evaluate_into_atomicity_and_failures() ! {
 	assert !sol_nan.has_primal()
 }
 
+fn test_continuous_evaluate_into_aliased_dst_at_scratch_boundary() ! {
+	for n in 32 .. 34 {
+		mut x := []f64{len: n, init: 3.0}
+		defer {
+			unsafe { x.free() }
+		}
+		mut obj := new_objective(n, nan_eval, unsafe { nil })!
+		defer {
+			obj.destroy()
+		}
+		if _ := obj.evaluate_into(x, mut x) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		for v in x {
+			assert v == 3.0
+		}
+	}
+}
+
 fn linear_x_eval(x []f64, mut grad []f64, _ voidptr) !f64 {
 	grad[0] = 1.0
 	return x[0]

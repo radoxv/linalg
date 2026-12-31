@@ -830,15 +830,11 @@ pub fn (mut t Tape) matvec_into(a tensor.TensorView[f64], x []Var, mut dst []Var
 	if required > u64(t.cfg.max_nodes - t.count) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'tape max_nodes capacity exceeded')
 	}
-	mut staged := []Var{len: rows}
-	defer {
-		unsafe { staged.free() }
-	}
 	orig_count := t.count
 	orig_has_grads := t.has_grads
 	for r := 0; r < rows; r++ {
 		if cols == 0 {
-			staged[r] = t.constant(0.0) or {
+			t.constant(0.0) or {
 				t.count = orig_count
 				t.has_grads = orig_has_grads
 				return err
@@ -872,10 +868,16 @@ pub fn (mut t Tape) matvec_into(a tensor.TensorView[f64], x []Var, mut dst []Var
 				return err
 			}
 		}
-		staged[r] = acc
 	}
+	// Each row ends at its last recorded node. Publish handles only after all reads of x.
+	nodes_per_row := int(per_row)
 	for r := 0; r < rows; r++ {
-		dst[r] = staged[r]
+		dst[r] = Var{
+			tape_id:    t.id
+			generation: t.gen
+			idx:        orig_count + (r + 1) * nodes_per_row - 1
+			valid:      true
+		}
 	}
 }
 
@@ -889,20 +891,20 @@ pub fn (mut t Tape) zero_grad() ! {
 	t.has_accum = false
 }
 
-fn (t &Tape) compute_sweep_into(loss Var, seed f64, mut sweep []f64) ! {
-	// Track structural reachability from loss so disconnected nodes (e.g. discarded
-	// scale(x, +Inf) under .propagate) never inject 0 * Inf = NaN into shared parents.
-	mut active := []bool{len: loss.idx + 1}
-	defer {
-		unsafe { active.free() }
-	}
-	sweep[loss.idx] = seed
-	active[loss.idx] = true
+struct SweepEntry {
+mut:
+	adj    f64
+	active bool
+}
+
+fn (t &Tape) compute_sweep_into(loss Var, seed f64, mut sweep []SweepEntry) ! {
+	// Structural reachability prevents disconnected nodes from injecting 0 * Inf into shared parents.
+	sweep[loss.idx] = SweepEntry{ adj: seed, active: true }
 	for i := loss.idx; i >= 0; i-- {
-		if !active[i] {
+		if !sweep[i].active {
 			continue
 		}
-		adj := sweep[i]
+		adj := sweep[i].adj
 		if t.cfg.nan_policy == .reject {
 			if !math.is_finite(adj) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite adjoint under reject policy')
@@ -913,28 +915,28 @@ fn (t &Tape) compute_sweep_into(loss Var, seed f64, mut sweep []f64) ! {
 		}
 		node := t.nodes.at(i) or { return translate_memory_error(err) }
 		if node.arity == 1 {
-			active[node.lhs] = true
+			sweep[node.lhs].active = true
 			contrib := adj * node.dlhs
-			next := sweep[node.lhs] + contrib
+			next := sweep[node.lhs].adj + contrib
 			if t.cfg.nan_policy == .reject && (!math.is_finite(contrib) || !math.is_finite(next)) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite adjoint accumulation under reject policy')
 			}
-			sweep[node.lhs] = next
+			sweep[node.lhs].adj = next
 		} else if node.arity == 2 {
-			active[node.lhs] = true
-			active[node.rhs] = true
+			sweep[node.lhs].active = true
+			sweep[node.rhs].active = true
 			c1 := adj * node.dlhs
-			n1 := sweep[node.lhs] + c1
+			n1 := sweep[node.lhs].adj + c1
 			if t.cfg.nan_policy == .reject && (!math.is_finite(c1) || !math.is_finite(n1)) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite adjoint accumulation under reject policy')
 			}
-			sweep[node.lhs] = n1
+			sweep[node.lhs].adj = n1
 			c2 := adj * node.drhs
-			n2 := sweep[node.rhs] + c2
+			n2 := sweep[node.rhs].adj + c2
 			if t.cfg.nan_policy == .reject && (!math.is_finite(c2) || !math.is_finite(n2)) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite adjoint accumulation under reject policy')
 			}
-			sweep[node.rhs] = n2
+			sweep[node.rhs].adj = n2
 		}
 	}
 }
@@ -944,13 +946,13 @@ fn (t &Tape) compute_sweep_into(loss Var, seed f64, mut sweep []f64) ! {
 // has_gradients() state remain unchanged.
 pub fn (mut t Tape) backward(loss Var) ! {
 	_ = t.validate_var(loss)!
-	mut sweep := []f64{len: loss.idx + 1}
+	mut sweep := []SweepEntry{len: loss.idx + 1}
 	defer {
 		unsafe { sweep.free() }
 	}
 	t.compute_sweep_into(loss, 1.0, mut sweep)!
 	for i := 0; i < sweep.len; i++ {
-		t.adjoints.set(i, sweep[i]) or { return translate_memory_error(err) }
+		t.adjoints.set(i, sweep[i].adj) or { return translate_memory_error(err) }
 	}
 	for i := sweep.len; i < t.count; i++ {
 		t.adjoints.set(i, 0.0) or { return translate_memory_error(err) }
@@ -967,31 +969,27 @@ pub fn (mut t Tape) backward_accumulate(loss Var, seed f64) ! {
 	if t.cfg.nan_policy == .reject && !math.is_finite(seed) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite seed under reject policy')
 	}
-	mut sweep := []f64{len: loss.idx + 1}
+	mut sweep := []SweepEntry{len: loss.idx + 1}
 	defer {
 		unsafe { sweep.free() }
 	}
 	t.compute_sweep_into(loss, seed, mut sweep)!
 	if t.has_accum {
-		mut merged := []f64{len: sweep.len}
-		defer {
-			unsafe { merged.free() }
-		}
 		for i := 0; i < sweep.len; i++ {
 			prev := t.adjoints.at(i) or { return translate_memory_error(err) }
-			sum_val := prev + sweep[i]
+			sum_val := prev + sweep[i].adj
 			if t.cfg.nan_policy == .reject && !math.is_finite(sum_val) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite accumulated adjoint under reject policy')
 			}
-			merged[i] = sum_val
+			sweep[i].adj = sum_val
 		}
-		for i := 0; i < merged.len; i++ {
-			t.adjoints.set(i, merged[i]) or { return translate_memory_error(err) }
+		for i := 0; i < sweep.len; i++ {
+			t.adjoints.set(i, sweep[i].adj) or { return translate_memory_error(err) }
 		}
 		t.has_grads = true
 	} else {
 		for i := 0; i < sweep.len; i++ {
-			t.adjoints.set(i, sweep[i]) or { return translate_memory_error(err) }
+			t.adjoints.set(i, sweep[i].adj) or { return translate_memory_error(err) }
 		}
 		for i := sweep.len; i < t.count; i++ {
 			t.adjoints.set(i, 0.0) or { return translate_memory_error(err) }
