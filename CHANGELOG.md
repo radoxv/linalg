@@ -4,6 +4,7 @@ All notable changes to `radoxv/linalg` are documented in this file.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 55% line coverage per executable library source file.
 - Split LP setup, simplex phases, and solution checks into private helpers without changing solver behavior.
 
 ## 0.2.3
